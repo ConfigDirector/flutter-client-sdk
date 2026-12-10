@@ -3319,7 +3319,8 @@ void main() {
       Map<String, Object?> configs = const {'dark-mode': darkModeOn},
       int formatVersion = 2,
       String clientSdkKeyDigest =
-          'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de',
+          'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+          'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2',
     }) => jsonEncode({
       'formatVersion': formatVersion,
       'clientSdkKeyDigest': clientSdkKeyDigest,
@@ -3437,8 +3438,7 @@ void main() {
       expect(event.variationId, '88888888-8888-4888-8888-888888888888');
     });
 
-    test('serves a value kept by an earlier version without a variation, rule '
-        'or share', () async {
+    test('serves a kept value without a variation, rule or share', () async {
       cachingProvider.stored = entry();
       final client = autoDispose(createClient());
       unawaited(client.initialize(const ConfigDirectorContext(id: 'user-1')));
@@ -4087,7 +4087,8 @@ void main() {
       final written = cachingProvider.writes.single;
       expect(
         (jsonDecode(written) as Map)['clientSdkKeyDigest'],
-        'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de',
+        'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+        'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2',
       );
       expect(written, isNot(contains('a-client-sdk-key')));
     });
@@ -4179,7 +4180,8 @@ void main() {
         'warning', () async {
       cachingProvider.stored = entry(
         clientSdkKeyDigest:
-            '1b7c1cc1b967c42801d6886d061d42850d4a0fa49c5670403917512f9ccbde8b',
+            'b849f119e99be3de3098a76d6897c112c0ef0740c6e5cd3c'
+            'af491c2f334bf69fdea67b647a1ecc6d3c2b143a008a2047',
       );
       final client = autoDispose(
         createClient(
@@ -4346,7 +4348,8 @@ void main() {
         'client SDK key by default', () async {
       SharedPreferences.setMockInitialValues({
         'configdirector-sdk:cached-values:'
-                'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de':
+                'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+                'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2':
             entry(),
       });
       final client = autoDispose(createClient(caching: const CachingOptions()));
@@ -4376,7 +4379,8 @@ void main() {
           jsonDecode(
                 preferences.getString(
                   'configdirector-sdk:cached-values:'
-                  'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de',
+                  'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+                  'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2',
                 )!,
               )
               as Map;
@@ -4403,13 +4407,15 @@ void main() {
 
       const preferenceKey =
           'configdirector-sdk:cached-values:'
-          'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de';
+          'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+          'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2';
       final preferences = await SharedPreferences.getInstance();
       expect(preferences.getKeys(), {preferenceKey});
       final kept = preferences.getString(preferenceKey)!;
       expect(
         (jsonDecode(kept) as Map)['clientSdkKeyDigest'],
-        'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de',
+        'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+        'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2',
       );
       expect(kept, isNot(contains('a-client-sdk-key')));
     });

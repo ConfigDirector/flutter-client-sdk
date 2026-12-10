@@ -3,10 +3,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const String _clientSdkKeyDigest =
-    'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de';
+    'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+    'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2';
 const String _preferenceKey =
     'configdirector-sdk:cached-values:'
-    'a436715ed46b2aacdf095eb10a8ed3d532c299456a62595160ebd77bf5be76de';
+    'ac17b6acded75686afc22eefeed0483f742ae8064896173e'
+    'e99090cc2ea5b8c537d8bd80794a3cb73c33e506c1dfc1e2';
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));

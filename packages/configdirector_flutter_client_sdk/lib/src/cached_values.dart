@@ -35,7 +35,7 @@ CachingPlan planCaching(
   if (!caching.enabled) {
     return const KeepNothing();
   }
-  final clientSdkKeyDigest = sha256
+  final clientSdkKeyDigest = sha384
       .convert(utf8.encode(live.clientSdkKey))
       .toString();
   return KeepValues(

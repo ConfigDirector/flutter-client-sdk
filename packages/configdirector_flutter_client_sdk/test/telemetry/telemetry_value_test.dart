@@ -10,10 +10,13 @@ void main() {
     // to derive the same id for the same value, or the dashboard would count
     // the same value twice.
     test('matches the ids the other SDKs generate', () {
-      expect(generateValueId('hello'), '1MoOW7eqAPjhZeoELVwO9G');
-      expect(generateValueId(''), '6ve2WrOl3mnciB6WIL2fIa');
-      expect(generateValueId('{"a":1}'), '02YSZ1nYJC4FpTxtj1zjMu');
-      expect(generateValueId('a' * 600), '5fN8d72HXaUK6VkcOwuKTN');
+      expect(generateValueId('hello'), '2jbLiz7aDmQcrA8EuwSGIV');
+      expect(generateValueId('world'), '510G6Y2s0lTVeSansn7khQ');
+      expect(generateValueId('42'), '4MWzvhfJy9K7HJY1IKHSl4');
+      expect(generateValueId(''), '1iyAr03mEvQQNyxDk93bYY');
+      expect(generateValueId('no'), '0zj3oDvfmbUyN1CHCVyEBc');
+      expect(generateValueId('{"a":1}'), '6vekNNDJ8X2iXERQPefQmJ');
+      expect(generateValueId('a' * 600), '1IBxtswzgi8jnOLAD200nt');
     });
 
     test('reports a value by the string it serializes to', () {

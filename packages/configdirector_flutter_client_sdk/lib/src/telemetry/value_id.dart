@@ -13,9 +13,9 @@ const String _base62Alphabet =
 /// large to report inline can still be counted.
 ///
 /// The same value produces the same id in every ConfigDirector SDK: the first
-/// [_digestBytes] bytes of its SHA-256 digest, encoded as base62.
+/// [_digestBytes] bytes of its SHA-384 digest, encoded as base62.
 String generateValueId(Object? value) {
-  final digest = sha256.convert(utf8.encode(value?.toString() ?? ''));
+  final digest = sha384.convert(utf8.encode(value?.toString() ?? ''));
   return _toBase62(digest.bytes.take(_digestBytes));
 }
 
