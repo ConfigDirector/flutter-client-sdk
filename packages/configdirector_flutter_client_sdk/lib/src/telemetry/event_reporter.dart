@@ -10,6 +10,7 @@ import '../types.dart';
 import 'event_aggregator.dart';
 import 'event_queue.dart';
 import 'telemetry_events.dart';
+import 'telemetry_report_size_limit.dart';
 import 'tracked_events.dart';
 
 const int _reportTooLargeStatus = 413;
@@ -117,37 +118,70 @@ final class HttpEventReporter implements EventReporter {
       ),
     );
 
-    final response = await _send(
-      jsonEncode({
-        'clientSdkKey': _sdkKey,
-        'instanceId': request.instanceId,
-        'metaContext': request.metaContext.toJson(),
-        if (request.context != null) 'context': request.context!.toJson(),
-        'discreteEvents': {
-          'trackedEvents': [
-            for (final entry in request.trackedEventEntries) entry.toJson(),
-          ],
-        },
-        'aggregatedEvents': {
-          'evaluatedConfig': [
-            for (final event in aggregated) event.toJson((e) => e.toJson()),
-          ],
-          'invalidContext': [
-            for (final entry in request.invalidContextSubmissions)
-              entry.toJson((submission) => submission.toJson()),
-          ],
-        },
-        'droppedEvents': {
-          'evaluatedConfig': request.evaluationSnapshot.droppedCount,
-        },
-      }),
-    );
+    final response = await _send(_boundedBodyOf(request, aggregated));
 
     if (response.fatalError) {
       _executeRequests = false;
     }
     return response;
   }
+
+  String _boundedBodyOf(
+    EventReportRequest request,
+    List<AggregatedEvent<EvaluatedConfigEvent>> evaluations,
+  ) {
+    final boundedReport = boundTelemetryReport(
+      evaluations: evaluations,
+      evaluationsDroppedByTheQueue: request.evaluationSnapshot.droppedCount,
+      evaluationJsonOf: (evaluation) => jsonEncode(_jsonFormOf(evaluation)),
+      bodyHolding: (keptEvaluations, evaluationsDropped) =>
+          _bodyOf(request, keptEvaluations, evaluationsDropped),
+    );
+    switch (boundedReport) {
+      case WholeTelemetryReport(:final body):
+        return body;
+      case TelemetryReportWithEntriesLeftOut(
+        :final body,
+        :final evaluationsLeftOut,
+      ):
+        _logger.warn(
+          '[EventReporter] The telemetry report reached the telemetry report '
+          'size limit of $telemetryReportSizeLimitBytes bytes. '
+          '$evaluationsLeftOut evaluations were not reported.',
+        );
+        return body;
+    }
+  }
+
+  String _bodyOf(
+    EventReportRequest request,
+    List<AggregatedEvent<EvaluatedConfigEvent>> evaluations,
+    int evaluationsDropped,
+  ) => jsonEncode({
+    'clientSdkKey': _sdkKey,
+    'instanceId': request.instanceId,
+    'metaContext': request.metaContext.toJson(),
+    if (request.context != null) 'context': request.context!.toJson(),
+    'discreteEvents': {
+      'trackedEvents': [
+        for (final entry in request.trackedEventEntries) entry.toJson(),
+      ],
+    },
+    'aggregatedEvents': {
+      'evaluatedConfig': [
+        for (final evaluation in evaluations) _jsonFormOf(evaluation),
+      ],
+      'invalidContext': [
+        for (final entry in request.invalidContextSubmissions)
+          entry.toJson((submission) => submission.toJson()),
+      ],
+    },
+    'droppedEvents': {'evaluatedConfig': evaluationsDropped},
+  });
+
+  static Map<String, Object?> _jsonFormOf(
+    AggregatedEvent<EvaluatedConfigEvent> evaluation,
+  ) => evaluation.toJson((event) => event.toJson());
 
   Future<ReporterResponse> _send(String body) async {
     final http.Response response;

@@ -24,6 +24,7 @@ EventReportRequest requestOf({
   ConfigDirectorContext? context,
   List<AggregatedEvent<InvalidContextSubmission>> invalidContextSubmissions =
       const [],
+  Object evaluatedValue = true,
 }) => EventReportRequest(
   metaContext: metaContext,
   instanceId: 'instance-id',
@@ -39,7 +40,7 @@ EventReportRequest requestOf({
           key: key,
           type: ConfigType.boolean,
           defaultValue: false,
-          evaluatedValue: true,
+          evaluatedValue: evaluatedValue,
           requestedType: 'bool',
           usedDefault: false,
           evaluationReason: EvaluationReason.foundMatch,
@@ -53,18 +54,20 @@ void main() {
   late HttpServer server;
   late RecordingLogger logger;
   late List<Map<String, Object?>> received;
+  late List<int> receivedBodyByteCounts;
   late int status;
 
   setUp(() async {
     logger = RecordingLogger();
     received = [];
+    receivedBodyByteCounts = [];
     status = 202;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     unawaited(
       server.forEach((request) async {
-        received.add(
-          jsonDecode(await utf8.decodeStream(request)) as Map<String, Object?>,
-        );
+        final body = await utf8.decodeStream(request);
+        receivedBodyByteCounts.add(utf8.encode(body).length);
+        received.add(jsonDecode(body) as Map<String, Object?>);
         request.response.statusCode = status;
         await request.response.close();
       }),
@@ -187,6 +190,35 @@ void main() {
         },
       ],
     );
+  });
+
+  test('bounds the report it sends from the background isolate at the '
+      'telemetry report size limit and warns through the application '
+      'logger', () async {
+    final reporter = createReporter();
+    addTearDown(reporter.close);
+
+    await reporter.report(
+      requestOf(
+        keys: [for (var index = 0; index < 8000; index++) 'config-$index'],
+        evaluatedValue: 'あ' * 500,
+      ),
+    );
+
+    expect(receivedBodyByteCounts.single, lessThanOrEqualTo(10485760));
+    final evaluationsSent =
+        (received.single['aggregatedEvents']!
+                as Map<String, Object?>)['evaluatedConfig']!
+            as List<Object?>;
+    expect(evaluationsSent, isNotEmpty);
+    expect(received.single['droppedEvents'], {
+      'evaluatedConfig': 8000 - evaluationsSent.length,
+    });
+    expect(logger.warnings, [
+      '[EventReporter] The telemetry report reached the telemetry report size '
+          'limit of 10485760 bytes. ${8000 - evaluationsSent.length} '
+          'evaluations were not reported.',
+    ]);
   });
 
   test('does not start the isolate when there is nothing to report', () async {

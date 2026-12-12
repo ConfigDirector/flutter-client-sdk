@@ -5,6 +5,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A telemetry report is now bounded at 10,485,760 bytes, the most ConfigDirector accepts, the same
+  way the other ConfigDirector SDKs bound their reports: a report fills up with the tracked events
+  first, then the evaluations, and the evaluations that do not fit are dropped at that flush and
+  counted in the report's dropped counts, with one warning per report naming how many were left out.
+  A report holds at most 1,000 tracked events and 1,000 evaluations, so in practice it stays under
+  the limit and is sent as before; the bound is a safeguard. The change is in
+  `configdirector_flutter_client_sdk`, which this release will require.
+
 ## [0.1.0-beta.9] - 2026-11-25
 
 ### Changed
