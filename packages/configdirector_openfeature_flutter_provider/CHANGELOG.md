@@ -5,8 +5,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0-beta.10] - 2026-12-15
+
 ### Changed
 
+- Requires version 1.10.0 of `configdirector_flutter_client_sdk`, which computes value ids with
+  SHA-384, bounds telemetry reports and keeps retrying after a rejected request, as described below.
+- The provider now computes the ids it reports to ConfigDirector for in-code default values, and the
+  digest of the client SDK key it keeps with the values on the device, with SHA-384 instead of
+  SHA-256. The key the values are kept under in `shared_preferences` changes with the digest. The
+  entry kept under the former key is neither read nor removed, so an app that starts without a
+  network on its first start after the upgrade serves in-code default values until it connects
+  once; an entry kept by a `CachingProvider` of your own carries the former digest and is removed
+  as unreadable, with the same effect. ConfigDirector resolves ids reported under either algorithm,
+  so nothing changes in what you call or in the values served. The change is in
+  `configdirector_flutter_client_sdk`, which this release will require.
+- The variant the provider reports for a value served without a variation, in offline mode or by
+  the test client, is that value's id, so it now differs from the variant an earlier version gave
+  the same value. A test that compares it with a fixed string needs the new id. The change is in
+  `configdirector_flutter_client_sdk`, which this release will require.
 - A telemetry report is now bounded at 10,485,760 bytes, the most ConfigDirector accepts, the same
   way the other ConfigDirector SDKs bound their reports: a report fills up with the tracked events
   first, then the evaluations, and the evaluations that do not fit are dropped at that flush and
