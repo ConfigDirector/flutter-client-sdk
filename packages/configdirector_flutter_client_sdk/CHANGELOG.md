@@ -5,6 +5,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-15
+
 ### Changed
 
 - The SDK now computes the ids it reports to ConfigDirector for in-code default values, and the
