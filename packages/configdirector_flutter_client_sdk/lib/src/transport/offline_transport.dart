@@ -20,6 +20,10 @@ final class OfflineTransport implements Transport {
   Stream<ConfigSet> get configSets => _configSets.stream;
 
   @override
+  Stream<ConfigDirectorConnectionException> get connectionRejections =>
+      const Stream.empty();
+
+  @override
   Future<ConnectOutcome> connect(
     ConfigDirectorContext context,
     Duration timeout,

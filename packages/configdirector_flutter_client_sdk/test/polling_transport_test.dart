@@ -14,6 +14,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'support/fakes.dart';
+import 'support/random_fractions.dart';
+import 'support/transports.dart';
 
 const Duration _timeout = Duration(seconds: 3);
 
@@ -56,6 +58,7 @@ void main() {
     http.Client client, {
     Duration pollingInterval = constants.defaultPollingInterval,
     bool ephemeral = false,
+    double randomFraction = 0,
   }) => TransportOptions(
     clientSdkKey: 'a-client-sdk-key',
     baseUrl: Uri.parse('https://sdk.example.com'),
@@ -75,6 +78,7 @@ void main() {
     connectionRetryDelay: (_) => Duration.zero,
     httpClient: client,
     pollingInterval: pollingInterval,
+    randomFraction: () => randomFraction,
   );
 
   MockClient respondWith(List<http.Response> responses) {
@@ -609,62 +613,6 @@ void main() {
     });
   });
 
-  test('stops polling after an unrecoverable failure', () {
-    fakeAsync((async) {
-      final transport = PollingTransport(
-        optionsWith(
-          respondWith([http.Response('invalid sdk key', 401)]),
-          pollingInterval: const Duration(seconds: 10),
-        ),
-      );
-      addTearDown(transport.dispose);
-
-      unawaited(
-        transport.connect(
-          const ConfigDirectorContext(),
-          _timeout,
-          ClientConnectAction.initialization,
-        ),
-      );
-      async.elapse(const Duration(seconds: 60));
-
-      expect(
-        logger.messages,
-        contains(contains('unrecoverable error, will not poll')),
-      );
-      expect(logger.errors, contains(contains('invalid sdk key')));
-      expect(requests.length, 1);
-    });
-  });
-
-  test('ignores reconnect attempts after an unrecoverable failure', () async {
-    final transport = PollingTransport(
-      optionsWith(respondWith([http.Response('invalid sdk key', 403)])),
-    );
-    addTearDown(transport.dispose);
-
-    final first = await transport.connect(
-      const ConfigDirectorContext(),
-      _timeout,
-      ClientConnectAction.initialization,
-    );
-    final second = await transport.connect(
-      const ConfigDirectorContext(),
-      _timeout,
-      ClientConnectAction.initialization,
-    );
-
-    expect(first, ConnectOutcome.failedFatally);
-    expect(second, ConnectOutcome.failedFatally);
-    expect(requests.length, 1);
-    expect(
-      logger.messages.any(
-        (message) => message.contains('prior unrecoverable error'),
-      ),
-      isTrue,
-    );
-  });
-
   test('logs a malformed response body', () async {
     final transport = PollingTransport(
       optionsWith(respondWith([http.Response('not json', 200)])),
@@ -744,5 +692,378 @@ void main() {
     await pumpEventQueue();
 
     expect(configSets, isEmpty);
+  });
+
+  group('a rejected poll', () {
+    const thirtySeconds = Duration(seconds: 30);
+
+    PollingTransport transportAnswering(
+      List<http.Response> responses, {
+      Duration pollingInterval = thirtySeconds,
+      double randomFraction = randomFractionOfTheShortestWait,
+    }) => disposedAfterTheTest(
+      PollingTransport(
+        optionsWith(
+          respondWith(responses),
+          pollingInterval: pollingInterval,
+          randomFraction: randomFraction,
+        ),
+      ),
+    );
+
+    test('is rejected for a 401, naming the server\'s answer and the next '
+        'wait', () async {
+      final transport = transportAnswering([
+        http.Response('invalid sdk key', 401),
+      ]);
+      final rejections = rejectionsOf(transport);
+
+      final outcome = await transport.connect(
+        const ConfigDirectorContext(),
+        _timeout,
+        ClientConnectAction.initialization,
+      );
+
+      expect(outcome, ConnectOutcome.rejected);
+      expect(
+        rejections.single.message,
+        'Connection failed with status: 401 (invalid sdk key). The client '
+        'will try again in 30 seconds.',
+      );
+    });
+
+    test('carries the status on the rejection', () async {
+      final transport = transportAnswering([http.Response('', 403)]);
+      final rejections = rejectionsOf(transport);
+
+      await transport.connect(
+        const ConfigDirectorContext(),
+        _timeout,
+        ClientConnectAction.initialization,
+      );
+
+      expect(rejections.single.status, 403);
+    });
+
+    test('leaves an empty server answer out of the rejection', () async {
+      final transport = transportAnswering([http.Response('  ', 404)]);
+      final rejections = rejectionsOf(transport);
+
+      await transport.connect(
+        const ConfigDirectorContext(),
+        _timeout,
+        ClientConnectAction.initialization,
+      );
+
+      expect(
+        rejections.single.message,
+        'Connection failed with status: 404. The client will try again in 30 '
+        'seconds.',
+      );
+    });
+
+    test('serves the new values once a poll is accepted after a 404', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response('not found', 404),
+          http.Response(
+            configSetBody(
+              configs: {'plan': configJson('plan', 'string', 'pro')},
+            ),
+            200,
+          ),
+        ]);
+        final configSets = <ConfigSet>[];
+        transport.configSets.listen(configSets.add);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds);
+
+        expect(requests, hasLength(2));
+        expect(configSets.single.configs.keys, ['plan']);
+      });
+    });
+
+    test('sends no poll before a rejection wait longer than its polling '
+        'interval is over', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response('not found', 404),
+        ], randomFraction: randomFractionOfTheLongestWait);
+
+        startConnecting(transport);
+        async.elapse(const Duration(milliseconds: 59998));
+        expect(requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+      });
+    });
+
+    test('sends no poll before a polling interval longer than the rejection '
+        'wait is over', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response('not found', 404),
+        ], pollingInterval: const Duration(minutes: 2));
+
+        startConnecting(transport);
+        async.elapse(
+          const Duration(minutes: 2) - const Duration(milliseconds: 1),
+        );
+        expect(requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+      });
+    });
+
+    test('waits the second step after a second rejected poll in a row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('not found', 404)]);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds);
+        async.elapse(
+          const Duration(seconds: 60) - const Duration(milliseconds: 1),
+        );
+        expect(requests, hasLength(2));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(3));
+      });
+    });
+
+    test('reports one rejection in full for rejected polls in a row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('not found', 404)]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 90));
+
+        expect(requests, hasLength(3));
+        expect(rejections, hasLength(1));
+      });
+    });
+
+    test('logs one warning naming the next wait for a later rejected poll in '
+        'a row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('not found', 404)]);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds);
+
+        expect(logger.warnings, [
+          '[PollingTransport] Connection failed with status: 404 (not found) '
+              'again. The client will try again in 1 minute.',
+        ]);
+      });
+    });
+
+    test('reports in full a poll rejected after an accepted one', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response(configSetBody(), 200),
+          http.Response('not found', 404),
+        ]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds);
+
+        expect(rejections, hasLength(1));
+      });
+    });
+
+    test('polls on its interval again once a poll is accepted', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response('not found', 404),
+          http.Response(configSetBody(), 200),
+        ]);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds * 3);
+
+        expect(requests, hasLength(4));
+      });
+    });
+
+    test('starts the count of rejections over once a poll is accepted', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          http.Response('not found', 404),
+          http.Response(configSetBody(), 200),
+          http.Response('not found', 404),
+        ]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds * 2);
+
+        expect(rejections.map((rejection) => rejection.message), [
+          endsWith('The client will try again in 30 seconds.'),
+          endsWith('The client will try again in 30 seconds.'),
+        ]);
+      });
+    });
+
+    test('sends a request at once when it connects again during the wait', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('not found', 404)]);
+        final rejections = rejectionsOf(transport);
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 1));
+
+        ConnectOutcome? outcome;
+        unawaited(
+          transport
+              .connect(
+                const ConfigDirectorContext(id: 'user-2'),
+                _timeout,
+                ClientConnectAction.contextUpdate,
+              )
+              .then((value) => outcome = value),
+        );
+        async.flushMicrotasks();
+
+        expect(requests, hasLength(2));
+        expect(outcome, ConnectOutcome.rejected);
+        expect(
+          rejections.last.message,
+          endsWith('The client will try again in 1 minute.'),
+        );
+      });
+    });
+
+    test('keeps polling on its interval after a 500', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('', 500)]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds * 2);
+
+        expect(requests, hasLength(3));
+        expect(rejections, isEmpty);
+      });
+    });
+
+    test('keeps polling on its interval after a 429', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('', 429)]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(thirtySeconds * 2);
+
+        expect(requests, hasLength(3));
+        expect(rejections, isEmpty);
+      });
+    });
+
+    test('schedules no poll when a rejected poll is answered after close', () {
+      fakeAsync((async) {
+        final answer = Completer<http.Response>();
+        final transport = PollingTransport(
+          optionsWith(
+            MockClient((request) {
+              requests.add(request);
+              return answer.future;
+            }),
+            pollingInterval: thirtySeconds,
+          ),
+        );
+        addTearDown(transport.dispose);
+        final rejections = rejectionsOf(transport);
+        startConnecting(transport);
+        async.flushMicrotasks();
+
+        transport.close();
+        answer.complete(http.Response('not found', 404));
+        async.elapse(const Duration(minutes: 5));
+
+        expect(requests, hasLength(1));
+        expect(rejections, isEmpty);
+      });
+    });
+
+    test('counts no rejection when a poll replaced by a newer connect is '
+        'rejected', () {
+      fakeAsync((async) {
+        final answers = [
+          Completer<http.Response>(),
+          Completer<http.Response>(),
+        ];
+        final transport = disposedAfterTheTest(
+          PollingTransport(
+            optionsWith(
+              MockClient((request) {
+                requests.add(request);
+                return answers[requests.length - 1].future;
+              }),
+              pollingInterval: thirtySeconds,
+            ),
+          ),
+        );
+        final rejections = rejectionsOf(transport);
+        startConnecting(transport);
+        async.flushMicrotasks();
+        startConnecting(transport);
+        async.flushMicrotasks();
+
+        answers[0].complete(http.Response('not found', 404));
+        answers[1].complete(http.Response('not found', 404));
+        async.flushMicrotasks();
+
+        expect(rejections.map((rejection) => rejection.message), [
+          endsWith('The client will try again in 30 seconds.'),
+        ]);
+      });
+    });
+
+    test('logs the status of a poll replaced by a newer connect that is '
+        'rejected', () {
+      fakeAsync((async) {
+        final answer = Completer<http.Response>();
+        final transport = disposedAfterTheTest(
+          PollingTransport(
+            optionsWith(
+              MockClient((request) {
+                requests.add(request);
+                return requests.length == 1
+                    ? answer.future
+                    : Future.value(http.Response(configSetBody(), 200));
+              }),
+              pollingInterval: thirtySeconds,
+            ),
+          ),
+        );
+        startConnecting(transport);
+        async.flushMicrotasks();
+        startConnecting(transport);
+        async.flushMicrotasks();
+
+        answer.complete(http.Response('not found', 401));
+        async.flushMicrotasks();
+
+        expect(logger.errors, [contains('Connection failed with status: 401')]);
+      });
+    });
+
+    test('sends nothing once it is closed during the rejection wait', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([http.Response('not found', 401)]);
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 1));
+
+        transport.close();
+        async.elapse(const Duration(minutes: 5));
+
+        expect(requests, hasLength(1));
+      });
+    });
   });
 }

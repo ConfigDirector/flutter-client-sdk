@@ -10,6 +10,7 @@ import 'package:configdirector_flutter_client_sdk/src/telemetry/event_queue.dart
 import 'package:configdirector_flutter_client_sdk/src/telemetry/event_reporter.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/isolate_event_reporter.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_events.dart';
+import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_report_outcome.dart';
 import 'package:configdirector_flutter_client_sdk/src/types.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -86,12 +87,11 @@ void main() {
     final reporter = createReporter();
     addTearDown(reporter.close);
 
-    final response = await reporter.report(
+    final outcome = await reporter.report(
       requestOf(context: const ConfigDirectorContext(id: 'user-123')),
     );
 
-    expect(response.success, isTrue);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<TelemetryReportAccepted>());
     expect(received.single['clientSdkKey'], 'a-client-sdk-key');
     expect(received.single['context'], {'id': 'user-123'});
   });
@@ -144,26 +144,40 @@ void main() {
   test(
     'reports what the isolate logs through the application logger',
     () async {
-      status = 401;
+      status = 413;
       final reporter = createReporter();
       addTearDown(reporter.close);
 
-      final response = await reporter.report(requestOf());
+      await reporter.report(requestOf());
 
-      expect(response.fatalError, isTrue);
-      expect(
-        logger.messages,
-        contains(contains('fatal status response (401)')),
-      );
+      expect(logger.messages, contains(contains('responded with status 413')));
     },
   );
+
+  test('answers a report rejected in the background isolate as rejected, '
+      'naming the status', () async {
+    status = 401;
+    final reporter = createReporter();
+    addTearDown(reporter.close);
+
+    final outcome = await reporter.report(requestOf());
+
+    expect(
+      outcome,
+      isA<TelemetryReportRejected>().having(
+        (rejected) => rejected.rejectionInWords,
+        'rejectionInWords',
+        'status 401',
+      ),
+    );
+  });
 
   test('sends a report holding only invalid context submissions from the '
       'background isolate', () async {
     final reporter = createReporter();
     addTearDown(reporter.close);
 
-    final response = await reporter.report(
+    final outcome = await reporter.report(
       requestOf(
         keys: const [],
         invalidContextSubmissions: [
@@ -177,7 +191,7 @@ void main() {
       ),
     );
 
-    expect(response.success, isTrue);
+    expect(outcome, isA<TelemetryReportAccepted>());
     expect(
       (received.single['aggregatedEvents']
           as Map<String, Object?>)['invalidContext'],
@@ -225,9 +239,9 @@ void main() {
     final reporter = createReporter();
     addTearDown(reporter.close);
 
-    final response = await reporter.report(requestOf(keys: const []));
+    final outcome = await reporter.report(requestOf(keys: const []));
 
-    expect(response.success, isTrue);
+    expect(outcome, isA<NoTelemetryToReport>());
     expect(received, isEmpty);
   });
 
@@ -236,9 +250,9 @@ void main() {
 
     await reporter.report(requestOf());
     await reporter.close();
-    final response = await reporter.report(requestOf());
+    final outcome = await reporter.report(requestOf());
 
-    expect(response.success, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(received, hasLength(1));
   });
 
@@ -249,7 +263,7 @@ void main() {
     final report = reporter.report(requestOf());
     await reporter.close();
 
-    expect((await report).success, isFalse);
+    expect(await report, isA<AnotherTelemetryReportFailure>());
     expect(received, isEmpty);
   });
 

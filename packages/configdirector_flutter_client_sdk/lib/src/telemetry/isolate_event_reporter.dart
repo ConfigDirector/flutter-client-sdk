@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import '../logger.dart';
 import 'event_reporter.dart';
+import 'telemetry_report_outcome.dart';
 
 /// An [EventReporter] that prepares and sends every report from a background
 /// isolate, so that hashing values, encoding the payload, and handling the
@@ -29,7 +30,7 @@ final class IsolateEventReporter implements EventReporter {
   final Uri _baseUrl;
   final ConfigDirectorLogger _logger;
 
-  final Map<int, Completer<ReporterResponse>> _pendingRequests = {};
+  final Map<int, Completer<TelemetryReportOutcome>> _pendingRequests = {};
 
   ReceivePort? _fromIsolate;
   Future<SendPort?>? _startup;
@@ -38,17 +39,17 @@ final class IsolateEventReporter implements EventReporter {
   bool _closed = false;
 
   @override
-  Future<ReporterResponse> report(EventReportRequest request) async {
+  Future<TelemetryReportOutcome> report(EventReportRequest request) async {
     if (_closed) {
-      return const ReporterResponse.failed();
+      return const AnotherTelemetryReportFailure();
     }
     if (request.isEmpty) {
-      return const ReporterResponse.succeeded();
+      return const NoTelemetryToReport();
     }
 
     final port = await (_startup ??= _start());
     if (_closed) {
-      return const ReporterResponse.failed();
+      return const AnotherTelemetryReportFailure();
     }
     if (port == null) {
       return _localFallback().report(request);
@@ -56,7 +57,7 @@ final class IsolateEventReporter implements EventReporter {
 
     final id = _nextRequestId;
     _nextRequestId += 1;
-    final completer = Completer<ReporterResponse>();
+    final completer = Completer<TelemetryReportOutcome>();
     _pendingRequests[id] = completer;
     try {
       port.send(_ReportMessage(id, request));
@@ -68,7 +69,7 @@ final class IsolateEventReporter implements EventReporter {
         error,
         stackTrace,
       );
-      return const ReporterResponse.failed();
+      return const AnotherTelemetryReportFailure();
     }
 
     return completer.future;
@@ -113,8 +114,8 @@ final class IsolateEventReporter implements EventReporter {
         if (!ready.isCompleted) {
           ready.complete(port);
         }
-      case _ReportResultMessage(:final id, :final response):
-        _pendingRequests.remove(id)?.complete(response);
+      case _ReportResultMessage(:final id, :final outcome):
+        _pendingRequests.remove(id)?.complete(outcome);
       case _LogMessage(:final level, :final message):
         _log(level, message);
       case final List<Object?> error:
@@ -134,7 +135,7 @@ final class IsolateEventReporter implements EventReporter {
     final pending = _pendingRequests.values.toList(growable: false);
     _pendingRequests.clear();
     for (final request in pending) {
-      request.complete(const ReporterResponse.failed());
+      request.complete(const AnotherTelemetryReportFailure());
     }
 
     if (!ready.isCompleted) {
@@ -198,8 +199,8 @@ void _telemetryIsolateMain(_IsolateInit init) {
     handled = handled.then((_) async {
       switch (message) {
         case _ReportMessage(:final id, :final request):
-          final response = await reporter.report(request);
-          init.responsePort.send(_ReportResultMessage(id, response));
+          final outcome = await reporter.report(request);
+          init.responsePort.send(_ReportResultMessage(id, outcome));
         case _CloseMessage():
           await reporter.close();
           requests.close();
@@ -257,10 +258,10 @@ final class _ReportMessage {
 }
 
 final class _ReportResultMessage {
-  const _ReportResultMessage(this.id, this.response);
+  const _ReportResultMessage(this.id, this.outcome);
 
   final int id;
-  final ReporterResponse response;
+  final TelemetryReportOutcome outcome;
 }
 
 final class _LogMessage {

@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import '../logger.dart';
+import '../transport/retry_of_a_failed_request.dart';
 import '../types.dart';
+import 'event_aggregator.dart';
 import 'event_queue.dart';
 import 'event_reporter.dart';
 import 'invalid_context_submissions.dart';
 import 'telemetry_client.dart';
 import 'telemetry_events.dart';
+import 'telemetry_report_outcome.dart';
 import 'tracked_event_queue.dart';
 import 'tracked_events.dart';
 
@@ -26,10 +29,12 @@ final class TelemetryEventCollector implements TelemetryClient {
     this.flushInterval = const Duration(seconds: 30),
     Duration initialFlushDelay = const Duration(seconds: 5),
     int evaluationQueueLimit = 1000,
+    RandomFraction randomFraction = randomFractionBelowOne,
   }) : _reporter = reporter,
        _currentMetaContext = currentMetaContext,
        _instanceId = instanceId,
        _logger = logger,
+       _randomFraction = randomFraction,
        _evaluationEventQueue = EventQueue(limit: evaluationQueueLimit) {
     _flushTimer = Timer(initialFlushDelay, _onFlushTimer);
   }
@@ -40,6 +45,7 @@ final class TelemetryEventCollector implements TelemetryClient {
   final SdkMetaContext Function() _currentMetaContext;
   final Future<String> _instanceId;
   final ConfigDirectorLogger _logger;
+  final RandomFraction _randomFraction;
   final EventQueue<EvaluatedConfigEvent> _evaluationEventQueue;
   final InvalidContextSubmissions _invalidContextSubmissions =
       InvalidContextSubmissions();
@@ -48,12 +54,15 @@ final class TelemetryEventCollector implements TelemetryClient {
   ConfigDirectorContext? _context;
   Timer? _flushTimer;
   Future<void> _flushChain = Future.value();
-  bool _collecting = true;
   bool _closed = false;
+  bool _pausedAfterARejectedReport = false;
+  int _rejectedReportsInARow = 0;
+
+  bool get _isCollecting => !_closed && !_pausedAfterARejectedReport;
 
   @override
   void evaluatedConfig(EvaluatedConfigEvent event) {
-    if (!_collecting) {
+    if (!_isCollecting) {
       return;
     }
     _evaluationEventQueue.push(event);
@@ -61,7 +70,7 @@ final class TelemetryEventCollector implements TelemetryClient {
 
   @override
   void recordInvalidContextKind(String contextKindSample) {
-    if (!_collecting) {
+    if (!_isCollecting) {
       return;
     }
     _invalidContextSubmissions.recordInvalidContextKind(contextKindSample);
@@ -69,7 +78,7 @@ final class TelemetryEventCollector implements TelemetryClient {
 
   @override
   void recordContextOverSizeLimit(ContextSizeLimitReason reason) {
-    if (!_collecting) {
+    if (!_isCollecting) {
       return;
     }
     _invalidContextSubmissions.recordOverSizeLimit(reason);
@@ -80,7 +89,7 @@ final class TelemetryEventCollector implements TelemetryClient {
     TrackedEventAdmission admission,
     ConfigDirectorContext? context,
   ) {
-    if (!_collecting) {
+    if (!_isCollecting) {
       return;
     }
     for (final warning in _trackedEventQueue.add(admission)) {
@@ -97,23 +106,15 @@ final class TelemetryEventCollector implements TelemetryClient {
       return;
     }
 
-    _flushTimer?.cancel();
-    final flush = _flush();
+    final reportOfThePreviousContext = _flushNowThenOnTheInterval();
     _context = context;
-    await flush;
+    await reportOfThePreviousContext;
 
-    await _flushAndScheduleNext();
+    await _flushNowThenOnTheInterval();
   }
 
   @override
-  Future<void> flush() {
-    if (_closed) {
-      return Future.value();
-    }
-
-    _flushTimer?.cancel();
-    return _flushAndScheduleNext();
-  }
+  Future<void> flush() => _flushNowThenOnTheInterval();
 
   @override
   Future<void> close() async {
@@ -121,28 +122,59 @@ final class TelemetryEventCollector implements TelemetryClient {
       return;
     }
     _closed = true;
-    _collecting = false;
     _flushTimer?.cancel();
     _flushTimer = null;
 
     await _flush();
     await _reporter.close();
-    _discardCollectedEvents();
+    _discardHeldTelemetry();
   }
 
-  void _onFlushTimer() => unawaited(_flushAndScheduleNext());
+  void _onFlushTimer() => unawaited(_flushNowThenOnTheInterval());
 
-  Future<void> _flushAndScheduleNext() async {
-    await _flush();
-
-    if (!_collecting || _closed) {
-      return;
+  Future<void> _flushNowThenOnTheInterval() {
+    if (!_isCollecting) {
+      return Future.value();
     }
+
     _flushTimer?.cancel();
-    _flushTimer = Timer(flushInterval, _onFlushTimer);
+    return _flush();
   }
 
   Future<void> _flush() {
+    final heldTelemetry = _takeHeldTelemetry();
+    final flush = _flushChain.then((_) async {
+      final outcome = _outcomeOfAFlushAfter(
+        await _outcomeOfReporting(heldTelemetry),
+        closed: _closed,
+      );
+      switch (outcome) {
+        case _OutcomeOfTheReport(reportOutcome: TelemetryReportAccepted()):
+          _rejectedReportsInARow = 0;
+          _flushAfter(flushInterval);
+        case _OutcomeOfTheReport(
+          reportOutcome: NoTelemetryToReport() ||
+              AnotherTelemetryReportFailure(),
+        ):
+          _flushAfter(flushInterval);
+        case _OutcomeOfTheReport(
+          reportOutcome: TelemetryReportRejected(:final rejectionInWords),
+        ):
+          _pauseAfterARejectedReport(rejectionInWords);
+        case _RejectedAfterClose(:final rejectionInWords):
+          _logger.warn(
+            '[TelemetryEventCollector] A telemetry report was rejected with '
+            '$rejectionInWords.',
+          );
+        case _OvertakenByThePause() || _AnsweredAfterClose():
+          return;
+      }
+    });
+    _flushChain = flush.catchError((Object _) {});
+    return flush;
+  }
+
+  _HeldTelemetry? _takeHeldTelemetry() {
     final evaluationSnapshot = _evaluationEventQueue.takeSnapshot();
     final invalidContextSubmissions = _invalidContextSubmissions
         .takeAggregated();
@@ -152,60 +184,129 @@ final class TelemetryEventCollector implements TelemetryClient {
       invalidContextSubmissions,
       trackedEventEntries,
     )) {
-      return _flushChain;
+      return null;
     }
 
-    final metaContext = _currentMetaContext();
-    final context = _context;
-    final flush = _flushChain.then(
-      (_) async => _send(
-        EventReportRequest(
-          evaluationSnapshot: evaluationSnapshot,
-          invalidContextSubmissions: invalidContextSubmissions,
-          trackedEventEntries: trackedEventEntries,
-          metaContext: metaContext,
-          instanceId: await _instanceId,
-          context: context,
-        ),
-      ),
+    return (
+      evaluationSnapshot: evaluationSnapshot,
+      invalidContextSubmissions: invalidContextSubmissions,
+      trackedEventEntries: trackedEventEntries,
+      metaContext: _currentMetaContext(),
+      context: _context,
     );
-    _flushChain = flush.catchError((Object _) {});
-    return flush;
   }
 
-  Future<void> _send(EventReportRequest request) async {
-    final ReporterResponse response;
+  Future<_OutcomeOfAFlush> _outcomeOfReporting(
+    _HeldTelemetry? heldTelemetry,
+  ) async {
+    if (_pausedAfterARejectedReport) {
+      return const _OvertakenByThePause();
+    }
+    if (heldTelemetry == null) {
+      return const _OutcomeOfTheReport(NoTelemetryToReport());
+    }
+
     try {
-      response = await _reporter.report(request);
+      return _OutcomeOfTheReport(
+        await _reporter.report(
+          EventReportRequest(
+            evaluationSnapshot: heldTelemetry.evaluationSnapshot,
+            invalidContextSubmissions: heldTelemetry.invalidContextSubmissions,
+            trackedEventEntries: heldTelemetry.trackedEventEntries,
+            metaContext: heldTelemetry.metaContext,
+            instanceId: await _instanceId,
+            context: heldTelemetry.context,
+          ),
+        ),
+      );
     } on Object catch (error, stackTrace) {
       _logger.warn(
         '[TelemetryEventCollector] Error reporting telemetry data',
         error,
         stackTrace,
       );
-      return;
-    }
-
-    if (response.fatalError) {
-      _stopCollecting();
+      return const _OutcomeOfTheReport(AnotherTelemetryReportFailure());
     }
   }
 
-  void _discardCollectedEvents() {
+  static _OutcomeOfAFlush _outcomeOfAFlushAfter(
+    _OutcomeOfAFlush outcome, {
+    required bool closed,
+  }) {
+    if (!closed) {
+      return outcome;
+    }
+    return switch (outcome) {
+      _OutcomeOfTheReport(
+        reportOutcome: TelemetryReportRejected(:final rejectionInWords),
+      ) =>
+        _RejectedAfterClose(rejectionInWords),
+      _ => const _AnsweredAfterClose(),
+    };
+  }
+
+  void _pauseAfterARejectedReport(String rejectionInWords) {
+    final pause = telemetryPauseAfterARejectedReport(
+      rejectedReportsInARowBefore: _rejectedReportsInARow,
+      randomFraction: _randomFraction(),
+    );
+    _rejectedReportsInARow = pause.rejectedReportsInARow;
+    _pausedAfterARejectedReport = true;
+    _discardHeldTelemetry();
+    _logger.warn(
+      '[TelemetryEventCollector] A telemetry report was rejected with '
+      '$rejectionInWords. Telemetry is paused for ${waitInWords(pause.duration)}.',
+    );
+
+    _flushTimer?.cancel();
+    _flushTimer = Timer(pause.duration, _collectAgainAfterThePause);
+  }
+
+  void _collectAgainAfterThePause() {
+    _pausedAfterARejectedReport = false;
+    _flushAfter(flushInterval);
+  }
+
+  void _flushAfter(Duration delay) {
+    _flushTimer?.cancel();
+    _flushTimer = Timer(delay, _onFlushTimer);
+  }
+
+  void _discardHeldTelemetry() {
     _evaluationEventQueue.clear();
     _invalidContextSubmissions.clear();
     _trackedEventQueue.clear();
   }
+}
 
-  void _stopCollecting() {
-    _collecting = false;
-    _flushTimer?.cancel();
-    _flushTimer = null;
-    _discardCollectedEvents();
-    unawaited(_reporter.close());
-    _logger.warn(
-      '[TelemetryEventCollector] Received a fatal error while reporting '
-      'telemetry. No longer collecting events.',
-    );
-  }
+typedef _HeldTelemetry = ({
+  EventQueueSnapshot<EvaluatedConfigEvent> evaluationSnapshot,
+  List<AggregatedEvent<InvalidContextSubmission>> invalidContextSubmissions,
+  List<TrackedEventEntry> trackedEventEntries,
+  SdkMetaContext metaContext,
+  ConfigDirectorContext? context,
+});
+
+sealed class _OutcomeOfAFlush {
+  const _OutcomeOfAFlush();
+}
+
+final class _OutcomeOfTheReport extends _OutcomeOfAFlush {
+  const _OutcomeOfTheReport(this.reportOutcome);
+
+  final TelemetryReportOutcome reportOutcome;
+}
+
+final class _OvertakenByThePause extends _OutcomeOfAFlush {
+  const _OvertakenByThePause();
+}
+
+final class _RejectedAfterClose extends _OutcomeOfAFlush {
+  const _RejectedAfterClose(this.rejectionInWords);
+
+  final String rejectionInWords;
+}
+
+final class _AnsweredAfterClose extends _OutcomeOfAFlush {
+  const _AnsweredAfterClose();
 }

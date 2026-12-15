@@ -3,8 +3,10 @@ import 'package:http/http.dart' as http;
 import '../client/client_events.dart';
 import '../client_session.dart';
 import '../constants.dart' as constants;
+import '../errors.dart';
 import '../logger.dart';
 import '../types.dart';
+import 'retry_of_a_failed_request.dart';
 
 /// Calculates how long to wait before the reconnection attempt numbered
 /// [attempt] (1-based).
@@ -18,9 +20,10 @@ final class TransportOptions {
     required this.metaContext,
     required this.clientSession,
     required this.logger,
-    required this.connectionRetryDelay,
+    this.connectionRetryDelay,
     this.httpClient,
     this.pollingInterval = constants.defaultPollingInterval,
+    this.randomFraction = randomFractionBelowOne,
   });
 
   final String clientSdkKey;
@@ -34,13 +37,15 @@ final class TransportOptions {
   ClientSession clientSession;
 
   final ConfigDirectorLogger logger;
-  final ConnectionRetryDelay connectionRetryDelay;
+  final ConnectionRetryDelay? connectionRetryDelay;
 
   /// An HTTP client to send requests with. When omitted, the transport creates
   /// and owns its own.
   final http.Client? httpClient;
 
   final Duration pollingInterval;
+
+  final RandomFraction randomFraction;
 
   /// Builds the request payload shared by every transport.
   Map<String, Object?> buildPayload(
@@ -62,8 +67,8 @@ enum ConnectOutcome {
   /// establish it after a transient failure or a timeout.
   connected,
 
-  /// The server rejected the connection with an unrecoverable status and the
-  /// transport stopped trying.
+  rejected,
+
   failedFatally,
 }
 
@@ -73,10 +78,8 @@ abstract interface class Transport {
   /// Emits every config set received from the server.
   Stream<ConfigSet> get configSets;
 
-  /// Connects using [context], returning once the connection is established,
-  /// once [timeout] elapses, or once the server rejects the connection with an
-  /// unrecoverable status. [action] is what prompted the attempt.
-  ///
+  Stream<ConfigDirectorConnectionException> get connectionRejections;
+
   /// [ConnectOutcome.connected] does not imply config state was received; that
   /// arrives on [configSets].
   Future<ConnectOutcome> connect(
@@ -92,10 +95,3 @@ abstract interface class Transport {
   /// Closes the connection and releases every resource held by the transport.
   void dispose();
 }
-
-/// Statuses in the 4xx range mean the request itself is wrong (an invalid SDK
-/// key, for instance), so retrying it would fail the same way. A 429 is the
-/// exception: the request is fine, there were just too many of them, so
-/// retrying later is expected to succeed.
-bool isStatusFatal(int? status) =>
-    status != null && status >= 400 && status < 500 && status != 429;

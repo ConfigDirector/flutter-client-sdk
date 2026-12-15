@@ -5,6 +5,7 @@ import 'package:configdirector_flutter_client_sdk/src/telemetry/event_aggregator
 import 'package:configdirector_flutter_client_sdk/src/telemetry/event_queue.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/event_reporter.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_events.dart';
+import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_report_outcome.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/value_id.dart';
 import 'package:configdirector_flutter_client_sdk/src/types.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -111,10 +112,9 @@ void main() {
   test('posts the report to the telemetry endpoint', () async {
     final reporter = reporterWith((_) => http.Response('', 202));
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isTrue);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<TelemetryReportAccepted>());
     expect(
       requests.single.url.toString(),
       'https://sdk.example.com/client/telemetry/v1',
@@ -405,7 +405,7 @@ void main() {
   test('sends a report holding only invalid context submissions', () async {
     final reporter = reporterWith((_) => http.Response('', 202));
 
-    final response = await reporter.report(
+    final outcome = await reporter.report(
       requestOf(
         [],
         invalidContextSubmissions: [
@@ -417,7 +417,7 @@ void main() {
       ),
     );
 
-    expect(response.success, isTrue);
+    expect(outcome, isA<TelemetryReportAccepted>());
     expect(requests, hasLength(1));
   });
 
@@ -519,9 +519,9 @@ void main() {
   test('sends nothing when there is nothing to report', () async {
     final reporter = reporterWith((_) => http.Response('', 202));
 
-    final response = await reporter.report(requestOf([]));
+    final outcome = await reporter.report(requestOf([]));
 
-    expect(response.success, isTrue);
+    expect(outcome, isA<NoTelemetryToReport>());
     expect(requests, isEmpty);
   });
 
@@ -533,28 +533,39 @@ void main() {
     expect(bodyOf(requests.single)['droppedEvents'], {'evaluatedConfig': 7});
   });
 
-  test('treats a client error as fatal and stops sending', () async {
+  test('answers a report rejected with a 401 as rejected, naming the '
+      'status', () async {
     final reporter = reporterWith((_) => http.Response('nope', 401));
 
-    final response = await reporter.report(requestOf([evaluation()]));
-    final afterFatal = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isTrue);
-    expect(afterFatal.fatalError, isTrue);
-    expect(requests, hasLength(1));
-    expect(logger.messages, contains(contains('fatal status response (401)')));
+    expect(
+      outcome,
+      isA<TelemetryReportRejected>().having(
+        (rejected) => rejected.rejectionInWords,
+        'rejectionInWords',
+        'status 401',
+      ),
+    );
+  });
+
+  test('keeps sending after a rejected report', () async {
+    final reporter = reporterWith((_) => http.Response('nope', 401));
+
+    await reporter.report(requestOf([evaluation()]));
+    await reporter.report(requestOf([evaluation()]));
+
+    expect(requests, hasLength(2));
   });
 
   test('discards a report too large for ConfigDirector with a warning and '
       'keeps sending', () async {
     final reporter = reporterWith((_) => http.Response('too large', 413));
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
     await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(requests, hasLength(2));
     expect(logger.warnings, [contains('413'), contains('413')]);
   });
@@ -562,32 +573,29 @@ void main() {
   test('keeps sending after a rate limit response', () async {
     final reporter = reporterWith((_) => http.Response('slow down', 429));
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
     await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(requests, hasLength(2));
   });
 
   test('keeps sending after a server error', () async {
     final reporter = reporterWith((_) => http.Response('', 503));
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
     await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(requests, hasLength(2));
   });
 
   test('does not fail when the request fails', () async {
     final reporter = reporterWith((_) => throw const SocketExceptionStub());
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(logger.messages, contains(contains('Error attempting to send')));
   });
 
@@ -600,10 +608,9 @@ void main() {
       timeout: const Duration(milliseconds: 20),
     );
 
-    final response = await reporter.report(requestOf([evaluation()]));
+    final outcome = await reporter.report(requestOf([evaluation()]));
 
-    expect(response.success, isFalse);
-    expect(response.fatalError, isFalse);
+    expect(outcome, isA<AnotherTelemetryReportFailure>());
     expect(logger.messages, contains(contains('Timed out after 20ms')));
   });
 }

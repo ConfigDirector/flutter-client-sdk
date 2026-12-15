@@ -5,6 +5,7 @@ import '../client/client_options.dart';
 import '../client/config_director_client.dart';
 import '../client/default_config_director_client.dart';
 import '../client_session.dart';
+import '../errors.dart';
 import '../lifecycle.dart';
 import '../logger.dart';
 import '../native_value_encoder.dart';
@@ -276,6 +277,10 @@ final class _InMemoryTransport implements Transport {
 
   @override
   Stream<ConfigSet> get configSets => _connection._configSets.stream;
+
+  @override
+  Stream<ConfigDirectorConnectionException> get connectionRejections =>
+      const Stream.empty();
 
   @override
   Future<ConnectOutcome> connect(

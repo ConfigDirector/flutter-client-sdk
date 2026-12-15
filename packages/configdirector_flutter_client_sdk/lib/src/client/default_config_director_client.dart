@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/widgets.dart';
@@ -35,8 +34,6 @@ import 'connection_plan.dart';
 
 /// Builds the transport the client connects with. Injectable for testing.
 typedef TransportFactory = Transport Function(TransportOptions options);
-
-const int _maxBackoffExponent = 9;
 
 enum _ConfigSetSource { none, cachedValues, livePayload }
 
@@ -101,7 +98,7 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
           ),
           clientSession: provisionalSession,
           logger: logger,
-          connectionRetryDelay: connectionRetryDelay ?? _exponentialRetryDelay,
+          connectionRetryDelay: connectionRetryDelay,
           httpClient: httpClient,
           pollingInterval: live.pollingInterval,
         );
@@ -208,6 +205,9 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
        _connectPrerequisites = connectPrerequisites,
        _cachedValuesStore = cachedValuesStore {
     _configSetSubscription = _transport.configSets.listen(_applyConfigSet);
+    _connectionRejectionSubscription = _transport.connectionRejections.listen(
+      _reportConnectionRejection,
+    );
     _lifecycleWatcher.start(_followAppLifecycle);
   }
 
@@ -222,6 +222,8 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
   final CachedValuesStore? _cachedValuesStore;
 
   late final StreamSubscription<ConfigSet> _configSetSubscription;
+  late final StreamSubscription<ConfigDirectorConnectionException>
+  _connectionRejectionSubscription;
 
   final Map<String, List<_ConfigWatcher>> _watchers = {};
 
@@ -239,6 +241,7 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
   ConfigSet? _configSet;
   ConfigDirectorContext? _currentContext;
   ConfigDirectorContext? _requestedContext;
+  bool _requestedContextAwaitsAdoption = false;
   bool _awaitingFirstValues = false;
   Completer<void> _readyOrDisposedSignal = Completer<void>();
   int _connectionGeneration = 0;
@@ -417,6 +420,7 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     _lifecycleWatcher.stop();
     unawaited(_telemetry.close());
     unawaited(_configSetSubscription.cancel());
+    unawaited(_connectionRejectionSubscription.cancel());
     unwatchAll();
 
     _awaitingFirstValues = false;
@@ -472,6 +476,7 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
       _hasConnected = true;
       _pendingAction = action;
       _requestedContext = context;
+      _requestedContextAwaitsAdoption = true;
       _awaitingFirstValues = true;
 
       await _connectPrerequisites;
@@ -484,12 +489,16 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
         _timeout,
         action,
       );
-      if (outcome == ConnectOutcome.failedFatally) {
-        _initializing = false;
-        return;
-      }
-      if (generation == _connectionGeneration) {
-        _adoptContext(context);
+      switch (outcome) {
+        case ConnectOutcome.connected:
+          if (generation == _connectionGeneration) {
+            _adoptRequestedContext();
+          }
+        case ConnectOutcome.rejected:
+          return;
+        case ConnectOutcome.failedFatally:
+          _initializing = false;
+          return;
       }
 
       final remaining = _timeout - stopwatch.elapsed;
@@ -500,9 +509,8 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
       if (!_ready) {
         _logger.warn(
           '[ConfigDirectorClient] Timed out waiting for ${action.description} after '
-          '${_timeout.inMilliseconds}ms. The client will continue to retry as long as no '
-          'fatal errors are detected. Configs will return the default value until the '
-          'connection succeeds.',
+          '${_timeout.inMilliseconds}ms. The client will continue to retry. Configs will '
+          'return the default value until the connection succeeds.',
         );
       }
     } on Object catch (error, stackTrace) {
@@ -589,6 +597,22 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
       '[ConfigDirectorClient] Serving the values kept on the device until '
       'live values arrive: $keys',
     );
+  }
+
+  void _reportConnectionRejection(ConfigDirectorConnectionException rejection) {
+    _initializing = false;
+    if (_requestedContextAwaitsAdoption) {
+      _adoptRequestedContext();
+    }
+    _logger.error(
+      '[ConfigDirectorClient] The connection was rejected.',
+      rejection,
+    );
+  }
+
+  void _adoptRequestedContext() {
+    _requestedContextAwaitsAdoption = false;
+    _adoptContext(_requestedContext);
   }
 
   void _adoptContext(ConfigDirectorContext? context) {
@@ -814,9 +838,6 @@ final class DefaultConfigDirectorClient implements ConfigDirectorClient {
     LiveConnectionMode.streaming => StreamingTransport(options),
     LiveConnectionMode.polling => PollingTransport(options),
   };
-
-  static Duration _exponentialRetryDelay(int attempt) =>
-      Duration(seconds: pow(2, min(attempt, _maxBackoffExponent)).toInt());
 
   void _validateDefaultValue<T extends Object>(T defaultValue) {
     if (defaultValue is Function) {

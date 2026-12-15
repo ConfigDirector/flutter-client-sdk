@@ -6,11 +6,14 @@ import 'package:configdirector_flutter_client_sdk/src/client_session.dart';
 import 'package:configdirector_flutter_client_sdk/src/transport/streaming_transport.dart';
 import 'package:configdirector_flutter_client_sdk/src/transport/transport.dart';
 import 'package:configdirector_flutter_client_sdk/src/types.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'support/fakes.dart';
+import 'support/random_fractions.dart';
+import 'support/transports.dart';
 
 const Duration _timeout = Duration(seconds: 3);
 
@@ -35,26 +38,42 @@ void main() {
     }
   });
 
-  TransportOptions optionsWith(http.Client client, {bool ephemeral = false}) =>
-      TransportOptions(
-        clientSdkKey: 'a-client-sdk-key',
-        baseUrl: Uri.parse('https://sdk.example.com'),
-        metaContext: const SdkMetaContext(
-          sdkName: 'flutter-client-sdk',
-          sdkVersion: '0.0.1',
-        ),
-        clientSession: ClientSession(
-          instanceId: 'instance-id',
-          ephemeral: ephemeral,
-        ),
-        logger: logger,
-        connectionRetryDelay: (attempt) {
-          final delay = Duration(milliseconds: attempt);
-          requestedRetryDelays.add(delay);
-          return delay;
-        },
-        httpClient: client,
-      );
+  TransportOptions transportOptions(
+    http.Client client, {
+    required ConnectionRetryDelay? connectionRetryDelay,
+    bool ephemeral = false,
+    double randomFraction = 0,
+  }) => TransportOptions(
+    clientSdkKey: 'a-client-sdk-key',
+    baseUrl: Uri.parse('https://sdk.example.com'),
+    metaContext: const SdkMetaContext(
+      sdkName: 'flutter-client-sdk',
+      sdkVersion: '0.0.1',
+    ),
+    clientSession: ClientSession(
+      instanceId: 'instance-id',
+      ephemeral: ephemeral,
+    ),
+    logger: logger,
+    connectionRetryDelay: connectionRetryDelay,
+    httpClient: client,
+    randomFraction: () => randomFraction,
+  );
+
+  TransportOptions optionsWith(
+    http.Client client, {
+    bool ephemeral = false,
+    double randomFraction = 0,
+  }) => transportOptions(
+    client,
+    connectionRetryDelay: (attempt) {
+      final delay = Duration(milliseconds: attempt);
+      requestedRetryDelays.add(delay);
+      return delay;
+    },
+    ephemeral: ephemeral,
+    randomFraction: randomFraction,
+  );
 
   /// A client that opens a server-sent events stream the test can write to.
   MockClient streamingClient({int status = 200}) =>
@@ -259,34 +278,6 @@ void main() {
     );
   });
 
-  test(
-    'logs an unrecoverable error when the server rejects the request',
-    () async {
-      final transport = StreamingTransport(
-        optionsWith(streamingClient(status: 401)),
-      );
-      addTearDown(transport.dispose);
-
-      final outcome = await transport.connect(
-        const ConfigDirectorContext(),
-        _timeout,
-        ClientConnectAction.initialization,
-      );
-
-      expect(outcome, ConnectOutcome.failedFatally);
-      expect(
-        logger.messages,
-        contains(
-          allOf(
-            contains('status: 401'),
-            contains('will not attempt to reconnect'),
-          ),
-        ),
-      );
-      expect(requestedRetryDelays, isEmpty);
-    },
-  );
-
   test('reports the connection as established once the stream opens', () async {
     final transport = StreamingTransport(optionsWith(streamingClient()));
     addTearDown(transport.dispose);
@@ -424,4 +415,281 @@ void main() {
       expect(configSets.length, 1);
     },
   );
+
+  group('a rejected request', () {
+    MockClient serverAnswering(List<int> statuses) =>
+        MockClient.streaming((request, _) async {
+          requests.add(request);
+          final status =
+              statuses[requests.length - 1 < statuses.length
+                  ? requests.length - 1
+                  : statuses.length - 1];
+          final body = StreamController<List<int>>();
+          bodies.add(body);
+          return http.StreamedResponse(
+            body.stream,
+            status,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        });
+
+    StreamingTransport transportAnswering(
+      List<int> statuses, {
+      double randomFraction = randomFractionOfTheShortestWait,
+    }) => disposedAfterTheTest(
+      StreamingTransport(
+        optionsWith(serverAnswering(statuses), randomFraction: randomFraction),
+      ),
+    );
+
+    test('is rejected for a 401, naming the next wait', () async {
+      final transport = transportAnswering([401]);
+      final rejections = rejectionsOf(transport);
+
+      final outcome = await transport.connect(
+        const ConfigDirectorContext(),
+        _timeout,
+        ClientConnectAction.initialization,
+      );
+
+      expect(outcome, ConnectOutcome.rejected);
+      expect(
+        rejections.single.message,
+        'Connection failed with status: 401. The client will try again in 30 '
+        'seconds.',
+      );
+      expect(rejections.single.status, 401);
+    });
+
+    test('returns from connect before the timeout once the server rejects the '
+        'request', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+
+        ConnectOutcome? outcome;
+        unawaited(
+          transport
+              .connect(
+                const ConfigDirectorContext(),
+                _timeout,
+                ClientConnectAction.initialization,
+              )
+              .then((value) => outcome = value),
+        );
+        async.flushMicrotasks();
+
+        expect(outcome, ConnectOutcome.rejected);
+      });
+    });
+
+    test('serves the new values once the server accepts the request after a '
+        '401', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401, 200]);
+        final configSets = <ConfigSet>[];
+        transport.configSets.listen(configSets.add);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 30));
+        sendEvent(configSetBody());
+        async.flushMicrotasks();
+
+        expect(requests, hasLength(2));
+        expect(configSets, hasLength(1));
+      });
+    });
+
+    test('sends no request before the wait spread over the whole step is '
+        'over', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([
+          401,
+        ], randomFraction: randomFractionOfTheLongestWait);
+
+        startConnecting(transport);
+        async.elapse(const Duration(milliseconds: 59998));
+        expect(requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+      });
+    });
+
+    test('waits the second step after a second rejected request in a row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 30));
+        async.elapse(
+          const Duration(seconds: 60) - const Duration(milliseconds: 1),
+        );
+        expect(requests, hasLength(2));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(3));
+      });
+    });
+
+    test('reports one rejection in full for rejected requests in a row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 90));
+
+        expect(requests, hasLength(3));
+        expect(rejections, hasLength(1));
+      });
+    });
+
+    test('logs one warning naming the next wait for a later rejection in a '
+        'row', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 30));
+
+        expect(logger.warnings, [
+          '[StreamingTransport] Connection failed with status: 401 again. The '
+              'client will try again in 1 minute.',
+        ]);
+      });
+    });
+
+    test('reports a rejection in full again once the stream has opened', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401, 200, 401]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 30));
+        unawaited(bodies.last.close());
+        async.elapse(const Duration(milliseconds: 1));
+
+        expect(requests, hasLength(3));
+        expect(rejections.map((rejection) => rejection.message), [
+          endsWith('The client will try again in 30 seconds.'),
+          endsWith('The client will try again in 30 seconds.'),
+        ]);
+      });
+    });
+
+    test('reports in full the first rejection of a new connect, waiting the '
+        'next step', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+        final rejections = rejectionsOf(transport);
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 1));
+
+        ConnectOutcome? outcome;
+        unawaited(
+          transport
+              .connect(
+                const ConfigDirectorContext(id: 'user-2'),
+                _timeout,
+                ClientConnectAction.contextUpdate,
+              )
+              .then((value) => outcome = value),
+        );
+        async.flushMicrotasks();
+
+        expect(requests, hasLength(2));
+        expect(outcome, ConnectOutcome.rejected);
+        expect(
+          rejections.last.message,
+          endsWith('The client will try again in 1 minute.'),
+        );
+      });
+    });
+
+    test('reports no rejection for a 429', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([429]);
+        final rejections = rejectionsOf(transport);
+
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 5));
+
+        expect(requests.length, greaterThan(1));
+        expect(rejections, isEmpty);
+      });
+    });
+
+    test('sends no retry once it is closed during the rejection wait', () {
+      fakeAsync((async) {
+        final transport = transportAnswering([401]);
+        startConnecting(transport);
+        async.elapse(const Duration(seconds: 1));
+
+        transport.close();
+        async.elapse(const Duration(minutes: 5));
+
+        expect(requests, hasLength(1));
+      });
+    });
+  });
+
+  group('another failure', () {
+    StreamingTransport transportSpreadingTheRetryDelay({
+      required double randomFraction,
+    }) {
+      final transport = StreamingTransport(
+        transportOptions(
+          MockClient.streaming((request, _) async {
+            requests.add(request);
+            return http.StreamedResponse(const Stream<List<int>>.empty(), 500);
+          }),
+          connectionRetryDelay: null,
+          randomFraction: randomFraction,
+        ),
+      );
+      addTearDown(transport.dispose);
+      return transport;
+    }
+
+    test('waits half of the first step of two seconds at the lowest random '
+        'fraction', () {
+      fakeAsync((async) {
+        final transport = transportSpreadingTheRetryDelay(randomFraction: 0);
+
+        unawaited(
+          transport.connect(
+            const ConfigDirectorContext(),
+            _timeout,
+            ClientConnectAction.initialization,
+          ),
+        );
+        async.elapse(const Duration(milliseconds: 999));
+        expect(requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+      });
+    });
+
+    test('waits up to the whole first step of two seconds', () {
+      fakeAsync((async) {
+        final transport = transportSpreadingTheRetryDelay(
+          randomFraction: randomFractionOfTheLongestWait,
+        );
+
+        unawaited(
+          transport.connect(
+            const ConfigDirectorContext(),
+            _timeout,
+            ClientConnectAction.initialization,
+          ),
+        );
+        async.elapse(const Duration(milliseconds: 1998));
+        expect(requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(requests, hasLength(2));
+      });
+    });
+  });
 }

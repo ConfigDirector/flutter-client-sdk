@@ -1,14 +1,15 @@
 import 'dart:async';
 
-import 'package:configdirector_flutter_client_sdk/src/telemetry/event_reporter.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_event_collector.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_events.dart';
+import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_report_outcome.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/tracked_events.dart';
 import 'package:configdirector_flutter_client_sdk/src/types.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/fakes.dart';
+import '../support/random_fractions.dart';
 
 const Duration _initialFlushDelay = Duration(seconds: 5);
 const Duration _flushInterval = Duration(seconds: 30);
@@ -43,6 +44,7 @@ void main() {
     SdkMetaContext Function() currentMetaContext = _currentMetaContext,
     Future<String>? instanceId,
     int evaluationQueueLimit = 1000,
+    double randomFraction = 0,
   }) => TelemetryEventCollector(
     reporter: reporter,
     currentMetaContext: currentMetaContext,
@@ -51,6 +53,7 @@ void main() {
     flushInterval: _flushInterval,
     initialFlushDelay: _initialFlushDelay,
     evaluationQueueLimit: evaluationQueueLimit,
+    randomFraction: () => randomFraction,
   );
 
   List<EvaluatedConfigEvent> reportedEvents(int index) =>
@@ -334,84 +337,6 @@ void main() {
     );
   });
 
-  test('collects no contexts over a size limit after a fatal error', () {
-    fakeAsync((async) {
-      final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter.response = const ReporterResponse.failed(fatalError: true);
-      async.elapse(_initialFlushDelay);
-
-      collector.recordContextOverSizeLimit(
-        ContextSizeLimitReason.identifierTooLong,
-      );
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      expect(reporter.requests, hasLength(1));
-    });
-  });
-
-  test('collects no invalid context submissions after a fatal error', () {
-    fakeAsync((async) {
-      final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter.response = const ReporterResponse.failed(fatalError: true);
-      async.elapse(_initialFlushDelay);
-
-      collector.recordInvalidContextKind('Device');
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      expect(reporter.requests, hasLength(1));
-    });
-  });
-
-  test('discards invalid context submissions recorded while a report that '
-      'ends in a fatal error was in flight', () {
-    fakeAsync((async) {
-      final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter
-        ..response = const ReporterResponse.failed(fatalError: true)
-        ..gate = Completer<void>();
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      collector.recordInvalidContextKind('Device');
-      reporter.gate!.complete();
-      async.flushMicrotasks();
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      expect(reporter.requests, hasLength(1));
-    });
-  });
-
-  test('discards events tracked while a report that ends in a fatal error was '
-      'in flight', () {
-    fakeAsync((async) {
-      final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter
-        ..response = const ReporterResponse.failed(fatalError: true)
-        ..gate = Completer<void>();
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      collector.trackedEvent(
-        admitTrackedEvent(
-          name: 'checkout-completed',
-          context: null,
-          options: null,
-          happenedAt: DateTime.utc(2026),
-        ),
-        null,
-      );
-      reporter.gate!.complete();
-      async.flushMicrotasks();
-      unawaited(collector.flush());
-      async.flushMicrotasks();
-
-      expect(reporter.requests, hasLength(1));
-    });
-  });
-
   test('reports the invalid context submissions left when it closes', () {
     fakeAsync((async) {
       final collector = createCollector()..recordInvalidContextKind('Device');
@@ -461,28 +386,10 @@ void main() {
     });
   });
 
-  test('stops collecting after a fatal error', () {
+  test('keeps collecting after a report that fails', () {
     fakeAsync((async) {
       final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter.response = const ReporterResponse.failed(fatalError: true);
-
-      async.elapse(_initialFlushDelay);
-      collector.evaluatedConfig(evaluation());
-      async.elapse(_flushInterval * 3);
-
-      expect(reporter.requests, hasLength(1));
-      expect(reporter.closeCount, 1);
-      expect(
-        logger.messages,
-        contains(contains('No longer collecting events')),
-      );
-    });
-  });
-
-  test('keeps collecting after a failure that is not fatal', () {
-    fakeAsync((async) {
-      final collector = createCollector()..evaluatedConfig(evaluation());
-      reporter.response = const ReporterResponse.failed();
+      reporter.outcome = const AnotherTelemetryReportFailure();
 
       async.elapse(_initialFlushDelay);
       collector.evaluatedConfig(evaluation());
@@ -543,6 +450,428 @@ void main() {
       async.flushMicrotasks();
 
       expect(reporter.closeCount, 1);
+    });
+  });
+
+  group('after a rejected report', () {
+    const rejectedWith401 = TelemetryReportRejected('status 401');
+    const firstPause = Duration(seconds: 30);
+    const secondPause = Duration(minutes: 1);
+
+    TrackedEventAdmission trackedEventAdmission() => admitTrackedEvent(
+      name: 'checkout-completed',
+      context: null,
+      options: null,
+      happenedAt: DateTime.utc(2026),
+    );
+
+    test('logs one warning naming the rejection and the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        createCollector().evaluatedConfig(evaluation());
+
+        async.elapse(_initialFlushDelay);
+
+        expect(logger.warnings, [
+          '[TelemetryEventCollector] A telemetry report was rejected with '
+              'status 401. Telemetry is paused for 30 seconds.',
+        ]);
+      });
+    });
+
+    test('sends the next report one flush interval after the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+        async.elapse(firstPause);
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(_flushInterval - const Duration(milliseconds: 1));
+        expect(reporter.requests, hasLength(1));
+
+        async.elapse(const Duration(milliseconds: 1));
+        expect(reporter.requests, hasLength(2));
+      });
+    });
+
+    test('reports only what was evaluated after the pause ended', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reportedEvents(1), [evaluation('theme')]);
+      });
+    });
+
+    test('pauses up to the whole step of the schedule', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector(
+          randomFraction: randomFractionOfTheLongestWait,
+        )..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        async.elapse(const Duration(milliseconds: 59998));
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(const Duration(milliseconds: 1));
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reportedEvents(1), [evaluation('theme')]);
+      });
+    });
+
+    test('pauses longer after a second rejected report in a row', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay + firstPause);
+
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+
+        expect(
+          logger.warnings.last,
+          endsWith('Telemetry is paused for 1 minute.'),
+        );
+      });
+    });
+
+    test('sends no report during the longer pause after a second rejected '
+        'report in a row', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay + firstPause);
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        async.elapse(secondPause - const Duration(milliseconds: 1));
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(const Duration(milliseconds: 1) + _flushInterval);
+
+        expect(reporter.requests, hasLength(2));
+      });
+    });
+
+    test('starts the count of rejected reports over after an accepted '
+        'report', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay + firstPause);
+        reporter.outcome = const TelemetryReportAccepted();
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+        reporter.outcome = rejectedWith401;
+
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+
+        expect(
+          logger.warnings.last,
+          endsWith('Telemetry is paused for 30 seconds.'),
+        );
+      });
+    });
+
+    test('keeps the count of rejected reports across a report that fails '
+        'another way', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay + firstPause);
+        reporter.outcome = const AnotherTelemetryReportFailure();
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+        reporter.outcome = rejectedWith401;
+
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+
+        expect(
+          logger.warnings.last,
+          endsWith('Telemetry is paused for 1 minute.'),
+        );
+      });
+    });
+
+    test('keeps the count of rejected reports across a flush with nothing to '
+        'report', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay + firstPause + _flushInterval);
+
+        collector.evaluatedConfig(evaluation());
+        async.elapse(_flushInterval);
+
+        expect(reporter.requests, hasLength(2));
+        expect(
+          logger.warnings.last,
+          endsWith('Telemetry is paused for 1 minute.'),
+        );
+      });
+    });
+
+    test('reports nothing evaluated while the rejected report was in '
+        'flight', () {
+      fakeAsync((async) {
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        reporter
+          ..outcome = rejectedWith401
+          ..gate = Completer<void>();
+        unawaited(collector.flush());
+        async.flushMicrotasks();
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        reporter.gate!.complete();
+        async.flushMicrotasks();
+        reporter.outcome = const TelemetryReportAccepted();
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reportedEvents(1), [evaluation('theme')]);
+      });
+    });
+
+    test('reports no invalid context submission recorded during the '
+        'pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector
+          ..recordInvalidContextKind('Device')
+          ..recordContextOverSizeLimit(ContextSizeLimitReason.nameTooLong);
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reporter.requests[1].invalidContextSubmissions, isEmpty);
+      });
+    });
+
+    test('reports no tracked event recorded during the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector.trackedEvent(trackedEventAdmission(), null);
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reporter.requests[1].trackedEventEntries, isEmpty);
+      });
+    });
+
+    test('sends no report for a flush asked for during the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        unawaited(collector.flush());
+        async.flushMicrotasks();
+
+        expect(reporter.requests, hasLength(1));
+      });
+    });
+
+    test('keeps the pause when a flush is asked for during it', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        unawaited(collector.flush());
+        async.elapse(firstPause - const Duration(milliseconds: 1));
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(const Duration(milliseconds: 1));
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(reporter.requests, hasLength(2));
+        expect(reportedEvents(1), [evaluation('theme')]);
+      });
+    });
+
+    test('sends no report for a context update during the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        unawaited(
+          collector.updateContext(const ConfigDirectorContext(id: 'user-2')),
+        );
+        async.flushMicrotasks();
+
+        expect(reporter.requests, hasLength(1));
+      });
+    });
+
+    test('reports with the context submitted during the pause once it is '
+        'over', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        unawaited(
+          collector.updateContext(const ConfigDirectorContext(id: 'user-2')),
+        );
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('theme'));
+        async.elapse(_flushInterval);
+
+        expect(
+          reporter.requests[1].context,
+          const ConfigDirectorContext(id: 'user-2'),
+        );
+      });
+    });
+
+    test('sends no report whose telemetry was taken before the pause '
+        'began', () {
+      fakeAsync((async) {
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        reporter
+          ..outcome = rejectedWith401
+          ..gate = Completer<void>();
+        unawaited(collector.flush());
+        async.flushMicrotasks();
+        collector.evaluatedConfig(evaluation('greeting'));
+        unawaited(collector.flush());
+        async.flushMicrotasks();
+
+        reporter.gate!.complete();
+        async.flushMicrotasks();
+
+        expect(reporter.requests, hasLength(1));
+      });
+    });
+
+    test('sends no report when it is closed during the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+
+        collector.evaluatedConfig(evaluation('greeting'));
+        unawaited(collector.close());
+        async.flushMicrotasks();
+
+        expect(reporter.requests, hasLength(1));
+      });
+    });
+
+    test('never collects again once it is closed during the pause', () {
+      fakeAsync((async) {
+        reporter.outcome = rejectedWith401;
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        async.elapse(_initialFlushDelay);
+        reporter.outcome = const TelemetryReportAccepted();
+        unawaited(collector.close());
+        async.flushMicrotasks();
+
+        async.elapse(firstPause);
+        collector.evaluatedConfig(evaluation('greeting'));
+        async.elapse(_flushInterval * 3);
+
+        expect(reporter.requests, hasLength(1));
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+  });
+
+  group('a report rejected after close', () {
+    test('logs a warning naming the rejection when the report sent on close '
+        'is rejected', () {
+      fakeAsync((async) {
+        reporter.outcome = const TelemetryReportRejected('status 401');
+        final collector = createCollector()..evaluatedConfig(evaluation());
+
+        unawaited(collector.close());
+        async.flushMicrotasks();
+
+        expect(logger.warnings, [
+          '[TelemetryEventCollector] A telemetry report was rejected with '
+              'status 401.',
+        ]);
+      });
+    });
+
+    test('begins no pause when the report sent on close is rejected', () {
+      fakeAsync((async) {
+        reporter.outcome = const TelemetryReportRejected('status 401');
+        final collector = createCollector()..evaluatedConfig(evaluation());
+
+        unawaited(collector.close());
+        async.flushMicrotasks();
+
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test('begins no pause when the rejection arrives after close', () {
+      fakeAsync((async) {
+        final collector = createCollector()..evaluatedConfig(evaluation());
+        reporter
+          ..outcome = const TelemetryReportRejected('status 401')
+          ..gate = Completer<void>();
+        unawaited(collector.flush());
+        async.flushMicrotasks();
+
+        unawaited(collector.close());
+        reporter.gate!.complete();
+        async.flushMicrotasks();
+
+        expect(async.pendingTimers, isEmpty);
+        expect(logger.warnings, [
+          '[TelemetryEventCollector] A telemetry report was rejected with '
+              'status 401.',
+        ]);
+      });
+    });
+  });
+
+  test('schedules no flush when it is closed just as a report is answered', () {
+    fakeAsync((async) {
+      final collector = createCollector()..evaluatedConfig(evaluation());
+      reporter.gate = Completer<void>();
+      unawaited(collector.flush());
+      async.flushMicrotasks();
+
+      unawaited(collector.close());
+      reporter.gate!.complete();
+      async.flushMicrotasks();
+
+      expect(async.pendingTimers, isEmpty);
     });
   });
 }

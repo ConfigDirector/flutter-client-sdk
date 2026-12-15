@@ -58,10 +58,10 @@ final class ConnectionOptions {
   /// platform, which has its own budget of the same length before the
   /// connection is attempted.
   ///
-  /// When streaming, the operation may still succeed after it times out, as
-  /// long as no unrecoverable errors are encountered. When polling, a fetch
-  /// that timed out is retried on the next polling interval. It has no effect
-  /// in [ConnectionMode.offline].
+  /// When streaming, the operation may still succeed after it times out,
+  /// because the client keeps retrying. When polling, a fetch that timed out is
+  /// retried on the next polling interval. It has no effect in
+  /// [ConnectionMode.offline].
   final Duration timeout;
 
   /// The base URL of the ConfigDirector SDK server. Set this only when routing

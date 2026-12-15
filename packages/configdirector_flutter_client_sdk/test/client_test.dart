@@ -782,29 +782,416 @@ void main() {
         isTrue,
       );
     });
+  });
 
-    test('returns at once when the server rejects the connection', () async {
-      transport.connectOutcome = ConnectOutcome.failedFatally;
-      final client = autoDispose(
-        createClient(
-          connection: const ConnectionOptions(
-            timeout: Duration(milliseconds: 500),
-          ),
-        ),
+  group('a rejected connection', () {
+    const rejection = ConfigDirectorConnectionException(
+      'Connection failed with status: 401. The client will try again in 45 '
+      'seconds.',
+      401,
+    );
+    const userContext = ConfigDirectorContext(id: 'user-1');
+    const otherUserContext = ConfigDirectorContext(id: 'user-2');
+
+    String proPlanConfigSetBody() => jsonEncode({
+      'kind': 'full',
+      'configs': {
+        'plan': {
+          'id': 'plan-id',
+          'key': 'plan',
+          'type': 'string',
+          'value': 'pro',
+          'valueId': 'value-id',
+        },
+      },
+    });
+
+    MockClient streamingServerAnswering(
+      List<int> statuses, {
+      required List<http.Request> requests,
+      Duration answerDelay = Duration.zero,
+    }) => MockClient.streaming((request, _) async {
+      requests.add(request as http.Request);
+      final status =
+          statuses[requests.length <= statuses.length
+              ? requests.length - 1
+              : statuses.length - 1];
+      final body = StreamController<List<int>>();
+      addTearDown(body.close);
+      await Future<void>.delayed(answerDelay);
+      if (status != 200) {
+        return http.StreamedResponse(body.stream, status);
+      }
+      body.add(utf8.encode('data: ${proPlanConfigSetBody()}\n\n'));
+      return http.StreamedResponse(
+        body.stream,
+        200,
+        headers: const {'content-type': 'text/event-stream'},
       );
+    });
+
+    MockClient pollingServerAnswering(
+      List<int> statuses, {
+      required List<http.Request> requests,
+    }) => MockClient((request) async {
+      requests.add(request);
+      final status =
+          statuses[requests.length <= statuses.length
+              ? requests.length - 1
+              : statuses.length - 1];
+      return status == 200
+          ? http.Response(proPlanConfigSetBody(), 200)
+          : http.Response('invalid sdk key', status);
+    });
+
+    Object? givenContextOf(http.Request request) =>
+        (jsonDecode(request.body) as Map<String, Object?>)['givenContext'];
+
+    test('ends initialize before the timeout', () {
+      fakeAsync((async) {
+        transport.connectRejection = rejection;
+        final client = autoDispose(
+          createClient(
+            connection: const ConnectionOptions(timeout: Duration(seconds: 5)),
+          ),
+        );
+
+        var initialized = false;
+        unawaited(
+          client.initialize(userContext).then((_) => initialized = true),
+        );
+        async.elapse(const Duration(seconds: 4));
+
+        expect(initialized, isTrue);
+      });
+    });
+
+    test('adopts the context initialize was given', () async {
+      transport.connectRejection = rejection;
+      final client = autoDispose(createClient());
       final contexts = <ConfigDirectorContext?>[];
       client.onContextUpdated.listen((event) => contexts.add(event.context));
 
-      final stopwatch = Stopwatch()..start();
-      await client.initialize(const ConfigDirectorContext(id: 'user-1'));
+      await client.initialize(userContext);
       await pumpEventQueue();
 
-      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 250)));
+      expect(client.context, userContext);
+      expect(contexts, [userContext]);
+      expect(telemetry.contextUpdates, [userContext]);
+    });
+
+    test('ends initializing without becoming ready', () async {
+      transport.connectRejection = rejection;
+      final client = autoDispose(createClient());
+
+      await client.initialize(userContext);
+
+      expect(client.isInitializing, isFalse);
       expect(client.isReady, isFalse);
-      expect(client.context, isNull);
-      expect(contexts, isEmpty);
-      expect(telemetry.contextUpdates, isEmpty);
+    });
+
+    test('logs the rejection as an error', () async {
+      transport.connectRejection = rejection;
+      final client = autoDispose(createClient());
+
+      await client.initialize(userContext);
+
+      expect(logger.errorMessages, [
+        '[ConfigDirectorClient] The connection was rejected.',
+      ]);
+      expect(logger.errors, ['$rejection']);
+    });
+
+    test('logs no timeout warning', () async {
+      transport.connectRejection = rejection;
+      final client = autoDispose(createClient());
+
+      await client.initialize(userContext);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
       expect(logger.warnings, isNot(contains(contains('Timed out'))));
+    });
+
+    test('connects with the context initialize was given when the network '
+        'resumes', () async {
+      transport.connectRejection = rejection;
+      final client = autoDispose(createClient());
+      await client.initialize(userContext);
+      transport.connectRejection = null;
+
+      client.pauseNetwork();
+      await client.resumeNetwork();
+
+      expect(transport.connectCalls.map((call) => call.context), [
+        userContext,
+        userContext,
+      ]);
+    });
+
+    test(
+      'becomes ready once config state arrives after the rejection',
+      () async {
+        transport.connectRejection = rejection;
+        final client = autoDispose(createClient());
+        await client.initialize(userContext);
+
+        transport.emitConfigSet(configSet(configs: const {}));
+        await pumpEventQueue();
+
+        expect(client.isReady, isTrue);
+      },
+    );
+
+    test('adopts the context of a rejected context update', () async {
+      final client = autoDispose(createClient());
+      await client.initialize(userContext);
+      final contexts = <ConfigDirectorContext?>[];
+      client.onContextUpdated.listen((event) => contexts.add(event.context));
+      transport.connectRejection = rejection;
+
+      await client.updateContext(otherUserContext);
+      await pumpEventQueue();
+
+      expect(client.context, otherUserContext);
+      expect(contexts, [otherUserContext]);
+      expect(telemetry.contextUpdates, [userContext, otherUserContext]);
+    });
+
+    test('connects with the context of a rejected context update when the '
+        'network resumes', () async {
+      final client = autoDispose(createClient());
+      await client.initialize(userContext);
+      transport.connectRejection = rejection;
+      await client.updateContext(otherUserContext);
+      transport.connectRejection = null;
+
+      client.pauseNetwork();
+      await client.resumeNetwork();
+
+      expect(transport.connectCalls.map((call) => call.context), [
+        userContext,
+        otherUserContext,
+        otherUserContext,
+      ]);
+    });
+
+    test('adopts the context of a context update the moment the rejection is '
+        'reported', () async {
+      final client = autoDispose(createClient());
+      await client.initialize(userContext);
+      transport.holdConnects = true;
+      final update = client.updateContext(otherUserContext);
+      await pumpEventQueue();
+
+      transport.rejectConnection(rejection);
+
+      expect(client.context, otherUserContext);
+      transport.heldConnects.single.complete();
+      await update;
+    });
+
+    test('logs a rejection reported after the connection was established, '
+        'adopting no context again', () async {
+      final client = autoDispose(createClient());
+      await client.initialize(userContext);
+      final contexts = <ConfigDirectorContext?>[];
+      client.onContextUpdated.listen((event) => contexts.add(event.context));
+
+      transport.rejectConnection(rejection);
+      await pumpEventQueue();
+
+      expect(logger.errorMessages, [
+        '[ConfigDirectorClient] The connection was rejected.',
+      ]);
+      expect(contexts, isEmpty);
+      expect(client.context, userContext);
+    });
+
+    test('over streaming, adopts the context initialize was given when the '
+        'server rejects the SDK key', () async {
+      final client = createClientOverHttp(
+        ConnectionMode.streaming,
+        MockClient.streaming(
+          (request, _) async =>
+              http.StreamedResponse(const Stream<List<int>>.empty(), 401),
+        ),
+      );
+
+      await client.initialize(userContext);
+
+      expect(client.context, userContext);
+      expect(client.isInitializing, isFalse);
+      expect(logger.errorMessages, [
+        '[ConfigDirectorClient] The connection was rejected.',
+      ]);
+    });
+
+    test('over polling, adopts the context initialize was given when the '
+        'server rejects the SDK key', () async {
+      final client = createClientOverHttp(
+        ConnectionMode.polling,
+        MockClient((request) async => http.Response('invalid sdk key', 401)),
+      );
+
+      await client.initialize(userContext);
+
+      expect(client.context, userContext);
+      expect(client.isInitializing, isFalse);
+      expect(logger.errorMessages, [
+        '[ConfigDirectorClient] The connection was rejected.',
+      ]);
+    });
+
+    test('over streaming, becomes ready on the retry after its client SDK key '
+        'was rejected', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.streaming,
+          streamingServerAnswering([401, 200], requests: requests),
+        );
+        final readyEvents = <ClientReadyEvent>[];
+        client.onClientReady.listen(readyEvents.add);
+
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 1));
+        expect(client.isReady, isFalse);
+
+        async.elapse(const Duration(seconds: 60));
+
+        expect(client.isReady, isTrue);
+        expect(client.getValue('plan', 'free'), 'pro');
+        expect(readyEvents, hasLength(1));
+      });
+    });
+
+    test('over streaming, retries a rejected initialize with the context '
+        'initialize was given', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.streaming,
+          streamingServerAnswering([401, 200], requests: requests),
+        );
+
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 61));
+
+        expect(requests, hasLength(2));
+        expect(givenContextOf(requests[1]), {'id': 'user-1'});
+      });
+    });
+
+    test('over streaming, retries a rejected context update with the context '
+        'it was given', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.streaming,
+          streamingServerAnswering([200, 401, 200], requests: requests),
+        );
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 1));
+
+        unawaited(client.updateContext(otherUserContext));
+        async.elapse(const Duration(seconds: 61));
+
+        expect(requests, hasLength(3));
+        expect(givenContextOf(requests[2]), {'id': 'user-2'});
+      });
+    });
+
+    test('over polling, retries a rejected initialize with the context '
+        'initialize was given', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.polling,
+          pollingServerAnswering([401, 200], requests: requests),
+        );
+
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 61));
+
+        expect(requests, hasLength(2));
+        expect(givenContextOf(requests[1]), {'id': 'user-1'});
+      });
+    });
+
+    test('over polling, retries a rejected context update with the context '
+        'it was given', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.polling,
+          pollingServerAnswering([200, 401, 200], requests: requests),
+        );
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 1));
+
+        unawaited(client.updateContext(otherUserContext));
+        async.elapse(const Duration(seconds: 61));
+
+        expect(requests, hasLength(3));
+        expect(givenContextOf(requests[2]), {'id': 'user-2'});
+      });
+    });
+
+    test('over streaming, reports in full a rejection that arrives after '
+        'initialize timed out, ending initializing', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.streaming,
+          streamingServerAnswering(
+            [401],
+            requests: requests,
+            answerDelay: const Duration(seconds: 5),
+          ),
+        );
+
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 4));
+        expect(client.isInitializing, isTrue);
+
+        async.elapse(const Duration(seconds: 2));
+
+        expect(client.isInitializing, isFalse);
+        expect(logger.errorMessages, [
+          '[ConfigDirectorClient] The connection was rejected.',
+        ]);
+        expect(
+          logger.errors.where(
+            (error) => error.startsWith('ConfigDirectorConnectionException'),
+          ),
+          [
+            matches(
+              RegExp(
+                r'^ConfigDirectorConnectionException: Connection failed with '
+                r'status: 401\. The client will try again in \d+ seconds\.$',
+              ),
+            ),
+          ],
+        );
+      });
+    });
+
+    test('over streaming, sends no retry while the network is paused during '
+        'the rejection wait', () {
+      fakeAsync((async) {
+        final requests = <http.Request>[];
+        final client = createClientOverHttp(
+          ConnectionMode.streaming,
+          streamingServerAnswering([401, 200], requests: requests),
+        );
+        unawaited(client.initialize(userContext));
+        async.elapse(const Duration(seconds: 1));
+
+        client.pauseNetwork();
+        async.elapse(const Duration(minutes: 5));
+
+        expect(requests, hasLength(1));
+      });
     });
   });
 
@@ -816,15 +1203,6 @@ void main() {
 
       expect(client.isReady, isFalse);
       expect(client.isInitializing, isTrue);
-    });
-
-    test('turns false when the server rejects the connection', () async {
-      transport.connectOutcome = ConnectOutcome.failedFatally;
-      final client = autoDispose(createClient());
-
-      await client.initialize();
-
-      expect(client.isInitializing, isFalse);
     });
 
     test('turns false on dispose', () async {
@@ -2144,11 +2522,15 @@ void main() {
     });
 
     test(
-      'keeps the previous context when the server rejects the connection',
+      'sets the context to null when the server rejects the connection',
       () async {
         final client = autoDispose(createClient());
         await client.initialize(userContext);
-        transport.connectOutcome = ConnectOutcome.failedFatally;
+        transport.connectRejection = const ConfigDirectorConnectionException(
+          'Connection failed with status: 401. The client will try again in '
+          '45 seconds.',
+          401,
+        );
 
         await client.updateContext(contextWithAnInvalidContextKind);
 
@@ -2156,7 +2538,7 @@ void main() {
           transport.connectCalls.last.context,
           const ConfigDirectorContext(),
         );
-        expect(client.context, userContext);
+        expect(client.context, isNull);
       },
     );
 
@@ -4430,6 +4812,10 @@ final class _ConnectAfter implements Transport {
 
   @override
   Stream<ConfigSet> get configSets => _transport.configSets;
+
+  @override
+  Stream<ConfigDirectorConnectionException> get connectionRejections =>
+      _transport.connectionRejections;
 
   @override
   Future<ConnectOutcome> connect(

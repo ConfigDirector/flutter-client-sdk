@@ -57,8 +57,12 @@ abstract interface class ConfigDirectorClient {
   ///
   /// If the connection fails or is interrupted by a transient error (a network
   /// error, an internal server error, and so on) the client keeps trying to
-  /// connect. If it fails with a persistent error, such as an invalid SDK key,
-  /// the client stops trying and logs an error.
+  /// connect. If ConfigDirector rejects the connection or a poll (a 4xx answer
+  /// other than 429, like a 401 for an SDK key it does not accept), this
+  /// returns at once with the client not ready, an error is logged, and the
+  /// client keeps retrying with longer waits, from about a minute up to an
+  /// hour. In [ConnectionMode.polling] the next poll waits the longer of
+  /// [ConnectionOptions.pollingInterval] and that wait.
   ///
   /// In [ConnectionMode.offline] it opens no connection and completes once the
   /// values given in [ConnectionOptions.values] are loaded, with the client
@@ -92,7 +96,8 @@ abstract interface class ConfigDirectorClient {
   ///
   /// This does not change the moment [updateContext] is called: configs are
   /// evaluated against the previous context until the underlying connection
-  /// succeeds or times out. In [ConnectionMode.offline] it changes at once.
+  /// succeeds, times out or is rejected. In [ConnectionMode.offline] it
+  /// changes at once.
   ConfigDirectorContext? get context;
 
   /// Whether the client is ready, meaning the connection to the server
@@ -106,7 +111,9 @@ abstract interface class ConfigDirectorClient {
   /// It is `false` on creation, becomes `true` when [initialize] is called on a
   /// client that has never received config state, stays `true` through timeouts
   /// and retries, and becomes `false` when the first config state arrives, when
-  /// an unrecoverable connection error stops the retries, or on [dispose].
+  /// ConfigDirector rejects the connection (a 4xx answer other than 429, such as
+  /// a 401 for an SDK key it does not accept), or on [dispose]. After a rejected
+  /// connection or poll the client keeps retrying while this stays `false`.
   /// [updateContext] and [resumeNetwork] never set it.
   bool get isInitializing;
 

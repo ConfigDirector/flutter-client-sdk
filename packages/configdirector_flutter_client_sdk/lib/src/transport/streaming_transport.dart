@@ -2,16 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 
 import '../client/client_events.dart';
+import '../errors.dart';
 import '../eventsource/eventsource.dart';
 import '../logger.dart';
 import '../types.dart';
+import 'retry_of_a_failed_request.dart';
 import 'transport.dart';
 
 /// A [Transport] that keeps a server-sent events connection open, receiving
 /// config state as soon as it changes on the server.
-///
-/// [connect] never throws: a transient failure is retried in the background,
-/// and an unrecoverable one is logged and not retried.
 final class StreamingTransport implements Transport {
   StreamingTransport(TransportOptions options)
     : _options = options,
@@ -24,14 +23,22 @@ final class StreamingTransport implements Transport {
 
   final StreamController<ConfigSet> _configSets =
       StreamController<ConfigSet>.broadcast();
+  final StreamController<ConfigDirectorConnectionException>
+  _connectionRejections =
+      StreamController<ConfigDirectorConnectionException>.broadcast(sync: true);
 
   EventSourceClient? _eventSource;
   StreamSubscription<EventSourceMessage>? _messagesSubscription;
   StreamSubscription<Object>? _errorsSubscription;
   StreamSubscription<ReadyState>? _readyStateSubscription;
+  int _rejectionsInARow = 0;
 
   @override
   Stream<ConfigSet> get configSets => _configSets.stream;
+
+  @override
+  Stream<ConfigDirectorConnectionException> get connectionRejections =>
+      _connectionRejections.stream;
 
   @override
   Future<ConnectOutcome> connect(
@@ -42,6 +49,7 @@ final class StreamingTransport implements Transport {
     _releaseEventSource();
 
     final connected = Completer<ConnectOutcome>();
+    var applicationAskedForTheRequest = true;
 
     final eventSource = EventSourceClient(
       url: _url,
@@ -49,8 +57,15 @@ final class StreamingTransport implements Transport {
       headers: const {'Content-Type': 'application/json'},
       body: jsonEncode(_options.buildPayload(context)),
       client: _options.httpClient,
-      shouldReconnect: (state) => _shouldReconnect(state, connected),
-      calculateReconnectDelay: _calculateReconnectDelay,
+      calculateReconnectDelay: (state) {
+        final wait = _waitAfterAFailedAttempt(
+          state,
+          applicationAskedForTheRequest: applicationAskedForTheRequest,
+          connected: connected,
+        );
+        applicationAskedForTheRequest = false;
+        return wait;
+      },
     );
     _eventSource = eventSource;
 
@@ -62,7 +77,12 @@ final class StreamingTransport implements Transport {
     );
 
     _readyStateSubscription = eventSource.readyStates.listen((state) {
-      if (state == ReadyState.open && !connected.isCompleted) {
+      if (state != ReadyState.open) {
+        return;
+      }
+      _rejectionsInARow = 0;
+      applicationAskedForTheRequest = false;
+      if (!connected.isCompleted) {
         _logger.debug('[StreamingTransport] Connected');
         connected.complete(ConnectOutcome.connected);
       }
@@ -82,40 +102,62 @@ final class StreamingTransport implements Transport {
     }
   }
 
-  bool _shouldReconnect(
-    ReconnectionState state,
-    Completer<ConnectOutcome> connected,
-  ) {
-    if (!isStatusFatal(state.status)) {
-      return true;
-    }
-
-    _logger.error(
-      '[StreamingTransport] ${_fatalErrorMessage(state.status, state.error)}',
+  Duration _waitAfterAFailedAttempt(
+    ReconnectionState state, {
+    required bool applicationAskedForTheRequest,
+    required Completer<ConnectOutcome> connected,
+  }) {
+    final retry = retryOfAFailedRequest(
+      requestRejected: isRejectionStatus(state.status),
+      rejectionsInARowBefore: _rejectionsInARow,
+      failedAttemptsInARow: state.attempt,
+      applicationAskedForTheRequest: applicationAskedForTheRequest,
+      randomFraction: _options.randomFraction(),
     );
-    if (!connected.isCompleted) {
-      connected.complete(ConnectOutcome.failedFatally);
+    _rejectionsInARow = retry.rejectionsInARow;
+
+    switch (retry) {
+      case RejectionReportedInFull(:final wait):
+        _reportRejection(
+          ConfigDirectorConnectionException(
+            'Connection failed with status: ${state.status}. '
+            '${nextAttemptInWords(wait)}',
+            state.status,
+          ),
+        );
+        if (!connected.isCompleted) {
+          connected.complete(ConnectOutcome.rejected);
+        }
+        return wait;
+      case RejectionLoggedAsAWarning(:final wait):
+        _logger.warn(
+          '[StreamingTransport] Connection failed with status: ${state.status} '
+          'again. ${nextAttemptInWords(wait)}',
+        );
+        return wait;
+      case AnotherFailure(:final wait):
+        final delay =
+            _options.connectionRetryDelay?.call(state.attempt) ?? wait;
+        _logReconnectAttempt(state.attempt, delay);
+        return delay;
     }
-    return false;
   }
 
-  Duration _calculateReconnectDelay(ReconnectionState state) {
-    final delay = _options.connectionRetryDelay(state.attempt);
+  void _reportRejection(ConfigDirectorConnectionException rejection) {
+    if (!_connectionRejections.isClosed) {
+      _connectionRejections.add(rejection);
+    }
+  }
+
+  void _logReconnectAttempt(int attempt, Duration delay) {
     final message =
-        '[StreamingTransport] Scheduling reconnect attempt #${state.attempt} '
+        '[StreamingTransport] Scheduling reconnect attempt #$attempt '
         'in ${delay.inMilliseconds}ms.';
-    if (state.attempt <= 5) {
+    if (attempt <= 5) {
       _logger.info(message);
     } else {
       _logger.warn(message);
     }
-    return delay;
-  }
-
-  String _fatalErrorMessage(int? status, Object? error) {
-    final errorLine = error == null ? '' : ' Error: $error.';
-    return 'Connection failed with status: ${status ?? 'unknown'}.$errorLine '
-        'This is an unrecoverable error, will not attempt to reconnect.';
   }
 
   void _dispatchMessage(String data) {
@@ -151,6 +193,7 @@ final class StreamingTransport implements Transport {
   void dispose() {
     _releaseEventSource();
     unawaited(_configSets.close());
+    unawaited(_connectionRejections.close());
   }
 
   void _releaseEventSource() {

@@ -117,9 +117,9 @@ final class TestClient {
   /// has picked it up, it disarms the hold.
   void completeInitialization() => _connection.completeInitialization();
 
-  /// Fails a held `initialize` the way an invalid SDK key does: it completes
-  /// promptly, the client is not ready, and an error is logged. Called while no
-  /// `initialize` is held, it arms the next one to fail.
+  /// Fails a held `initialize`: it completes promptly, the client is not ready
+  /// and has no context, and an error is logged. Called while no `initialize`
+  /// is held, it arms the next one to fail.
   void failInitialization() => _connection.failInitialization();
 
   /// Makes the next `updateContext` wait, not ready, until
@@ -132,8 +132,8 @@ final class TestClient {
   /// has picked it up, it disarms the hold.
   void completeContextUpdate() => _connection.completeContextUpdate();
 
-  /// Fails a held `updateContext` the way an invalid SDK key does: it completes
-  /// promptly, the client is not ready, and an error is logged. Called while no
-  /// `updateContext` is held, it arms the next one to fail.
+  /// Fails a held `updateContext`: it completes promptly, the client is not
+  /// ready and keeps its previous context and values, and an error is logged.
+  /// Called while no `updateContext` is held, it arms the next one to fail.
   void failContextUpdate() => _connection.failContextUpdate();
 }

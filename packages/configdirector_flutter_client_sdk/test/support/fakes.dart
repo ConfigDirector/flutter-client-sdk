@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:configdirector_flutter_client_sdk/src/client/client_events.dart';
 import 'package:configdirector_flutter_client_sdk/src/client/client_options.dart';
 import 'package:configdirector_flutter_client_sdk/src/client_session.dart';
+import 'package:configdirector_flutter_client_sdk/src/errors.dart';
 import 'package:configdirector_flutter_client_sdk/src/lifecycle.dart';
 import 'package:configdirector_flutter_client_sdk/src/logger.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/event_reporter.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_client.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_events.dart';
+import 'package:configdirector_flutter_client_sdk/src/telemetry/telemetry_report_outcome.dart';
 import 'package:configdirector_flutter_client_sdk/src/telemetry/tracked_events.dart';
 import 'package:configdirector_flutter_client_sdk/src/transport/transport.dart';
 import 'package:configdirector_flutter_client_sdk/src/types.dart';
@@ -22,6 +24,9 @@ typedef ConnectCall = ({
 final class FakeTransport implements Transport {
   final StreamController<ConfigSet> _configSets =
       StreamController<ConfigSet>.broadcast();
+  final StreamController<ConfigDirectorConnectionException>
+  _connectionRejections =
+      StreamController<ConfigDirectorConnectionException>.broadcast(sync: true);
 
   final List<ConnectCall> connectCalls = [];
   int closeCount = 0;
@@ -30,8 +35,7 @@ final class FakeTransport implements Transport {
   /// Thrown by the next call to [connect], when set.
   Object? connectError;
 
-  /// Returned by every call to [connect].
-  ConnectOutcome connectOutcome = ConnectOutcome.connected;
+  ConfigDirectorConnectionException? connectRejection;
 
   /// Delays [connect] before it completes, to exercise the connect timeout.
   Duration connectDelay = Duration.zero;
@@ -43,6 +47,10 @@ final class FakeTransport implements Transport {
 
   @override
   Stream<ConfigSet> get configSets => _configSets.stream;
+
+  @override
+  Stream<ConfigDirectorConnectionException> get connectionRejections =>
+      _connectionRejections.stream;
 
   @override
   Future<ConnectOutcome> connect(
@@ -63,8 +71,16 @@ final class FakeTransport implements Transport {
     if (error != null) {
       throw error;
     }
-    return connectOutcome;
+    final rejection = connectRejection;
+    if (rejection != null) {
+      rejectConnection(rejection);
+      return ConnectOutcome.rejected;
+    }
+    return ConnectOutcome.connected;
   }
+
+  void rejectConnection(ConfigDirectorConnectionException rejection) =>
+      _connectionRejections.add(rejection);
 
   void emitConfigSet(ConfigSet configSet) => _configSets.add(configSet);
 
@@ -75,6 +91,7 @@ final class FakeTransport implements Transport {
   void dispose() {
     disposed = true;
     unawaited(_configSets.close());
+    unawaited(_connectionRejections.close());
   }
 }
 
@@ -138,8 +155,7 @@ final class FakeEventReporter implements EventReporter {
   final List<EventReportRequest> requests = [];
   int closeCount = 0;
 
-  /// The response the next [report] completes with.
-  ReporterResponse response = const ReporterResponse.succeeded();
+  TelemetryReportOutcome outcome = const TelemetryReportAccepted();
 
   /// Thrown by [report] when set.
   Object? error;
@@ -148,14 +164,14 @@ final class FakeEventReporter implements EventReporter {
   Completer<void>? gate;
 
   @override
-  Future<ReporterResponse> report(EventReportRequest request) async {
+  Future<TelemetryReportOutcome> report(EventReportRequest request) async {
     requests.add(request);
     await gate?.future;
     final error = this.error;
     if (error != null) {
       throw error;
     }
-    return response;
+    return outcome;
   }
 
   @override

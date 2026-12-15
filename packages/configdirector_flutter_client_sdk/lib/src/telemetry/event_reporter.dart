@@ -5,15 +5,13 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../logger.dart';
-import '../transport/transport.dart' show isStatusFatal;
 import '../types.dart';
 import 'event_aggregator.dart';
 import 'event_queue.dart';
 import 'telemetry_events.dart';
+import 'telemetry_report_outcome.dart';
 import 'telemetry_report_size_limit.dart';
 import 'tracked_events.dart';
-
-const int _reportTooLargeStatus = 413;
 
 bool nothingToReport(
   EventQueueSnapshot<EvaluatedConfigEvent> evaluationSnapshot,
@@ -55,21 +53,8 @@ final class EventReportRequest {
   );
 }
 
-@immutable
-final class ReporterResponse {
-  const ReporterResponse({required this.success, required this.fatalError});
-
-  const ReporterResponse.succeeded() : success = true, fatalError = false;
-
-  const ReporterResponse.failed({this.fatalError = false}) : success = false;
-
-  final bool success;
-
-  final bool fatalError;
-}
-
 abstract interface class EventReporter {
-  Future<ReporterResponse> report(EventReportRequest request);
+  Future<TelemetryReportOutcome> report(EventReportRequest request);
 
   Future<void> close();
 }
@@ -95,15 +80,10 @@ final class HttpEventReporter implements EventReporter {
   final http.Client _httpClient;
   final bool _ownsHttpClient;
 
-  bool _executeRequests = true;
-
   @override
-  Future<ReporterResponse> report(EventReportRequest request) async {
-    if (!_executeRequests) {
-      return const ReporterResponse.failed(fatalError: true);
-    }
+  Future<TelemetryReportOutcome> report(EventReportRequest request) async {
     if (request.isEmpty) {
-      return const ReporterResponse.succeeded();
+      return const NoTelemetryToReport();
     }
 
     final events = [
@@ -118,12 +98,7 @@ final class HttpEventReporter implements EventReporter {
       ),
     );
 
-    final response = await _send(_boundedBodyOf(request, aggregated));
-
-    if (response.fatalError) {
-      _executeRequests = false;
-    }
-    return response;
+    return _send(_boundedBodyOf(request, aggregated));
   }
 
   String _boundedBodyOf(
@@ -183,7 +158,7 @@ final class HttpEventReporter implements EventReporter {
     AggregatedEvent<EvaluatedConfigEvent> evaluation,
   ) => evaluation.toJson((event) => event.toJson());
 
-  Future<ReporterResponse> _send(String body) async {
+  Future<TelemetryReportOutcome> _send(String body) async {
     final http.Response response;
     try {
       response = await _httpClient
@@ -198,34 +173,25 @@ final class HttpEventReporter implements EventReporter {
         '[EventReporter] Timed out after ${_timeout.inMilliseconds}ms sending '
         'telemetry data.',
       );
-      return const ReporterResponse.failed();
+      return const AnotherTelemetryReportFailure();
     } on Object catch (error, stackTrace) {
       _logger.warn(
         '[EventReporter] Error attempting to send telemetry data',
         error,
         stackTrace,
       );
-      return const ReporterResponse.failed();
+      return const AnotherTelemetryReportFailure();
     }
 
     final status = response.statusCode;
-    if (_isReportStatusFatal(status)) {
-      _logger.warn(
-        '[EventReporter] Received a fatal status response ($status) from the '
-        'telemetry endpoint. No more telemetry data will be sent.',
-      );
-      return const ReporterResponse.failed(fatalError: true);
-    }
-    if (status == _reportTooLargeStatus) {
+    if (status == reportTooLargeStatus) {
       _logger.warn(
         '[EventReporter] The telemetry endpoint responded with status '
         '$status. The events in this report were discarded.',
       );
     }
 
-    return status >= 200 && status < 300
-        ? const ReporterResponse.succeeded()
-        : const ReporterResponse.failed();
+    return outcomeOfAnAnsweredReport(status);
   }
 
   @override
@@ -234,7 +200,4 @@ final class HttpEventReporter implements EventReporter {
       _httpClient.close();
     }
   }
-
-  static bool _isReportStatusFatal(int status) =>
-      isStatusFatal(status) && status != _reportTooLargeStatus;
 }
