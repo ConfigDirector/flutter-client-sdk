@@ -407,7 +407,12 @@ enum EvaluationReason {
   /// identifier to place it in a share, and returned the default targeting rule
   /// value. This SDK never returns it: a context without an identifier gets one
   /// derived from an ID the SDK stores for the app install or the website.
-  rolloutSkippedNoIdentifier('rollout-skipped-no-identifier');
+  rolloutSkippedNoIdentifier('rollout-skipped-no-identifier'),
+
+  /// The not-met value was returned because the context does not meet the
+  /// config's prerequisites. Server SDKs report it. This SDK never returns it:
+  /// it reports [foundMatch] for a value ConfigDirector evaluated for it.
+  prerequisiteNotMet('prerequisite-not-met');
 
   const EvaluationReason(this.wireName);
 

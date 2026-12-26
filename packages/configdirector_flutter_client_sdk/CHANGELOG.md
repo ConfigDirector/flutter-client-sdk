@@ -5,6 +5,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `EvaluationReason` gains `prerequisiteNotMet`: a config's not-met value was returned because the
+  context does not meet the config's prerequisites. Only server SDKs report it, and this SDK reports
+  `foundMatch` for every value ConfigDirector evaluated for it, but a `switch` that lists every
+  `EvaluationReason` needs a case for it. `configdirector_openfeature_flutter_provider` up to
+  0.1.0-beta.10 has such a `switch` and does not compile against this version, so upgrade the
+  provider along with the SDK.
+
 ## [1.10.0] - 2026-12-15
 
 ### Changed

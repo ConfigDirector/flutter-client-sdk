@@ -16,7 +16,8 @@ void main() {
     isDefaultValue:
         reason != EvaluationReason.foundMatch &&
         reason != EvaluationReason.cached &&
-        reason != EvaluationReason.rolloutSkippedNoIdentifier,
+        reason != EvaluationReason.rolloutSkippedNoIdentifier &&
+        reason != EvaluationReason.prerequisiteNotMet,
     reason: reason,
   );
 
@@ -116,6 +117,33 @@ void main() {
     final details = resolutionOf(
       evaluation(
         EvaluationReason.rolloutSkippedNoIdentifier,
+        valueId: 'value-id',
+        variation: const Variation(id: 'variation-id', name: 'control'),
+      ),
+      'value',
+    );
+
+    expect(details.variant, 'control');
+    expect(details.reason, 'DEFAULT');
+  });
+
+  test('a not-met value resolves with the reason DEFAULT and the value id as '
+      'variant', () {
+    final details = resolutionOf(
+      evaluation(EvaluationReason.prerequisiteNotMet, valueId: 'value-id'),
+      'value',
+    );
+
+    expect(details.value, 'value');
+    expect(details.variant, 'value-id');
+    expect(details.reason, 'DEFAULT');
+    expect(details.errorCode, isNull);
+  });
+
+  test('a not-met value of a named variation has its name as variant', () {
+    final details = resolutionOf(
+      evaluation(
+        EvaluationReason.prerequisiteNotMet,
         valueId: 'value-id',
         variation: const Variation(id: 'variation-id', name: 'control'),
       ),

@@ -10,6 +10,27 @@ Map<String, Object?> traitsFor(String country) => {
 };
 
 void main() {
+  group('EvaluationReason', () {
+    test('holds the reasons every SDK has, spelled the same way', () {
+      expect(
+        EvaluationReason.values.map((reason) => reason.wireName),
+        unorderedEquals([
+          'found-match',
+          'rollout-skipped-no-identifier',
+          'prerequisite-not-met',
+          'config-state-missing',
+          'client-not-ready',
+          'type-mismatch',
+          'value-missing',
+          'invalid-number',
+          'invalid-json',
+          'invalid-boolean',
+          'cached',
+        ]),
+      );
+    });
+  });
+
   group('Variation', () {
     test('compares by id and name', () {
       final first = Variation(id: 'variation-1', name: 'treatment');

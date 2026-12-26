@@ -23,6 +23,11 @@ ResolutionDetails<T> resolutionOf<T extends Object>(
     variant: _variantOf(evaluation),
     reason: 'DEFAULT',
   ),
+  EvaluationReason.prerequisiteNotMet => ResolutionDetails(
+    value: value,
+    variant: _variantOf(evaluation),
+    reason: 'DEFAULT',
+  ),
   EvaluationReason.valueMissing => ResolutionDetails(
     value: value,
     reason: 'DEFAULT',

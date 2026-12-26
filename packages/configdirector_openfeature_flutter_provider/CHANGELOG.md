@@ -5,6 +5,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The provider knows the evaluation reason `prerequisiteNotMet`, which returns a config's not-met
+  value because the context does not meet the config's prerequisites, and resolves it with the
+  OpenFeature reason `DEFAULT`. Only server SDKs report that reason: in Flutter a not-met value still
+  resolves with `TARGETING_MATCH`, as every value ConfigDirector evaluated does. The reason is in
+  `configdirector_flutter_client_sdk`, in the version this release will require.
+
 ## [0.1.0-beta.10] - 2026-12-15
 
 ### Changed
