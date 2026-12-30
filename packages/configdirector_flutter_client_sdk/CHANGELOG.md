@@ -5,6 +5,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-30
+
 ### Changed
 
 - `EvaluationReason` gains `prerequisiteNotMet`: a config's not-met value was returned because the
